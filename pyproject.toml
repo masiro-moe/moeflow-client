@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "moeflow-client"
+version = "0.4.1"
+description = "萌翻 MoeFlow 桌面客户端（P0 离线工作区 + P1 /api 反代与上传编排 + P2 本地 LLM 与 CPU 框选）"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "python-multipart>=0.0.9",
+    "pillow>=9.5",
+    "pywebview>=5.0",
+    "pydantic>=2.5",
+    "fonttools>=4.69",
+    "pymupdf>=1.24",
+    "httpx>=0.27",
+    "opencc-python-reimplemented>=0.1.7",
+]
+
+[project.optional-dependencies]
+# 框选（P2）：onnxruntime 是可选依赖 —— 缺了客户端仍能启动，
+# `/local/v1/detect/health` 会如实报告 available=false（检测接口 503）。
+detect = ["onnxruntime>=1.17"]
+# 本地 OCR（task-216）：PP-OCRv6 medium det+rec（onnxruntime-directml 已含 CPU EP）。
+# 缺这些依赖时客户端仍可启动，`/local/v1/ocr/health` 如实报告 available=false。
+# 注意：onnxruntime-directml 仅 Windows 可用；DML 不可用时会回退 CPU（需能 import onnxruntime）。
+ocr = [
+    "pyclipper>=1.3",
+    "onnxruntime-directml>=1.22",
+    "opencv-python-headless>=4.8",
+    "PyYAML>=6",
+]
+test = ["httpx>=0.27", "pytest>=8.0"]
+
+[project.scripts]
+moeflow-client = "moeflow_client.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+moeflow_client = ["static/*.html", "static/web/**/*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-q"

@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>萌翻 MoeFlow · P0 离线工作区</title>
+<style>
+  /* 单文件、零外链：不请求任何 CDN / 字体 / 图标，保证"全程离线"可断言 */
+  :root{
+    --bg:#0f1115; --panel:#171a21; --panel2:#1e222b; --line:#2b303b;
+    --text:#e6e9ef; --muted:#8b93a3; --accent:#5b9cf5; --accent2:#3c78d8;
+    --ok:#3fb950; --warn:#d29922; --err:#f85149; --box:#ff9f43;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{margin:0;background:var(--bg);color:var(--text);
+       font:14px/1.5 "Segoe UI","Microsoft YaHei",system-ui,-apple-system,sans-serif;
+       display:flex;flex-direction:column;overflow:hidden}
+  header{display:flex;align-items:center;gap:12px;padding:10px 16px;background:var(--panel);
+         border-bottom:1px solid var(--line);flex:none}
+  .brand{font-size:16px;font-weight:600;letter-spacing:.3px}
+  .tag{font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:10px;
+       padding:1px 8px;margin-left:8px;vertical-align:2px}
+  .health{margin-left:auto;font-size:12px;color:var(--muted);display:flex;gap:14px;align-items:center}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--muted);display:inline-block;margin-right:5px}
+  .dot.ok{background:var(--ok)} .dot.err{background:var(--err)}
+  main{flex:1;display:flex;min-height:0}
+  aside{width:330px;flex:none;background:var(--panel);border-right:1px solid var(--line);
+        display:flex;flex-direction:column;min-height:0}
+  section.block{padding:12px 14px;border-bottom:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+  section.block.grow{flex:1}
+  h2{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:0 0 8px}
+  .row{display:flex;gap:8px}
+  input[type=text]{flex:1;min-width:0;background:var(--panel2);border:1px solid var(--line);border-radius:8px;
+        color:var(--text);padding:7px 9px;font:inherit;outline:none}
+  input[type=text]:focus{border-color:var(--accent)}
+  select{background:var(--panel2);border:1px solid var(--line);border-radius:8px;color:var(--text);
+         padding:7px 6px;font:inherit;outline:none}
+  button,.btn{background:var(--panel2);border:1px solid var(--line);border-radius:8px;color:var(--text);
+        padding:7px 11px;font:inherit;cursor:pointer;white-space:nowrap}
+  button:hover,.btn:hover{border-color:var(--accent)}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  button.primary{background:var(--accent2);border-color:var(--accent2);color:#fff;font-weight:600}
+  button.primary:hover{background:var(--accent);border-color:var(--accent)}
+  button.ghost{background:transparent}
+  ul{list-style:none;margin:8px 0 0;padding:0;overflow:auto;min-height:0}
+  li.item{display:flex;align-items:center;gap:8px;padding:8px 9px;border-radius:8px;cursor:pointer;
+          border:1px solid transparent;margin-bottom:4px;background:var(--panel2)}
+  li.item:hover{border-color:var(--line)}
+  li.item.active{border-color:var(--accent);background:#1b2333}
+  li.item .name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  li.item .meta{font-size:11px;color:var(--muted);white-space:nowrap}
+  li.item .x{border:none;background:transparent;color:var(--muted);padding:0 4px;font-size:15px;line-height:1}
+  li.item .x:hover{color:var(--err)}
+  .empty-hint{color:var(--muted);font-size:12.5px;padding:6px 2px}
+  .viewer{flex:1;display:flex;flex-direction:column;min-width:0;min-height:0;background:#0b0d11}
+  .toolbar{display:flex;align-items:center;gap:10px;padding:9px 14px;border-bottom:1px solid var(--line);
+           background:var(--panel);flex:none}
+  .toolbar .meta{font-size:12.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .spacer{flex:1}
+  #stage{flex:1;display:flex;align-items:center;justify-content:center;overflow:auto;padding:16px;min-height:0}
+  #empty{color:var(--muted);text-align:center;line-height:2}
+  #canvasWrap{position:relative;display:inline-block;line-height:0;box-shadow:0 6px 30px rgba(0,0,0,.5);
+              border:1px solid var(--line)}
+  #pageImg{max-width:100%;max-height:calc(100vh - 190px);display:block;user-select:none;-webkit-user-drag:none}
+  #overlay{position:absolute;inset:0;cursor:crosshair;touch-action:none}
+  .box{position:absolute;border:2px solid var(--box);background:rgba(255,159,67,.14);pointer-events:none}
+  .box .idx{position:absolute;top:-19px;left:-2px;font-size:10px;background:var(--box);color:#111;
+            padding:0 4px;border-radius:3px 3px 0 0;line-height:16px}
+  .box .del{position:absolute;top:-10px;right:-10px;width:20px;height:20px;border-radius:50%;
+            background:#000c;border:1px solid var(--box);color:var(--text);font-size:12px;line-height:1;
+            padding:0;cursor:pointer;pointer-events:auto}
+  .box .del:hover{background:var(--err);border-color:var(--err);color:#fff}
+  #preview{position:absolute;border:2px dashed var(--accent);background:rgba(91,156,245,.18);pointer-events:none}
+  .status{padding:8px 14px;border-top:1px solid var(--line);background:var(--panel);font-size:12.5px;
+          color:var(--muted);min-height:36px;display:flex;gap:10px;align-items:center;flex:none}
+  .status .msg{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .status .msg.ok{color:var(--ok)} .status .msg.err{color:var(--err)} .status .msg.warn{color:var(--warn)}
+  kbd{background:var(--panel2);border:1px solid var(--line);border-radius:4px;padding:0 4px;font-size:11px}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">萌翻 MoeFlow<span class="tag">P0 离线工作区</span></div>
+  <div class="health">
+    <a id="webUiLink" href="/ui/" title="打开 frontend-v2 完整界面（同源，走 /api 反代）" style="margin-right:14px;color:#8ab4ff;text-decoration:none">完整界面 ›</a>
+    <span><span id="hdot" class="dot"></span><span id="htxt">连接本地服务中…</span></span>
+    <span id="hinfo"></span>
+  </div>
+</header>
+
+<main>
+  <aside>
+    <section class="block">
+      <h2>本地项目</h2>
+      <div class="row">
+        <input type="text" id="projectName" placeholder="项目名，如 第01话 试炼" autocomplete="off">
+        <button id="createBtn" class="primary">新建</button>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <select id="sourceLang" title="源语言">
+          <option value="ja">日语</option>
+          <option value="zh-Hans">简体中文</option>
+          <option value="ko">韩语</option>
+          <option value="en">英语</option>
+        </select>
+        <span style="font-size:12px;color:var(--muted);align-self:center">源语言（仅记录）</span>
+      </div>
+      <ul id="projectList"></ul>
+      <div id="projectEmpty" class="empty-hint">还没有项目。不需要账号，直接建。</div>
+    </section>
+
+    <section class="block grow">
+      <h2>页面</h2>
+      <div class="row">
+        <button id="importBtn" class="btn" style="flex:1">＋ 导入图片…</button>
+        <input type="file" id="fileInput" multiple accept="image/png,image/jpeg,image/webp,image/bmp,image/gif,image/tiff" hidden>
+      </div>
+      <ul id="fileList"></ul>
+      <div id="fileEmpty" class="empty-hint">导入 png / jpg / webp…（可多选）</div>
+    </section>
+  </aside>
+
+  <section class="viewer">
+    <div class="toolbar">
+      <span class="meta" id="fileMeta">未选择页面</span>
+      <div class="spacer"></div>
+      <button id="undoBtn" class="ghost" disabled>撤销</button>
+      <button id="clearBtn" class="ghost" disabled>清空</button>
+      <button id="saveBtn" class="primary" disabled>保存框</button>
+    </div>
+    <div id="stage">
+      <div id="empty">先在左侧建项目 → 导入图片 → 选中页面<br>然后在图片上<b>按住鼠标拖出方框</b>，点"保存框"。</div>
+      <div id="canvasWrap" hidden>
+        <img id="pageImg" alt="页面" draggable="false">
+        <div id="overlay"></div>
+        <div id="preview" hidden></div>
+      </div>
+    </div>
+    <div class="status">
+      <span class="msg" id="statusMsg">就绪 · 离线可用（不连服务器、不需要账号）</span>
+      <span style="font-size:11.5px;color:var(--muted)">拖动框 · <kbd>Ctrl</kbd>+<kbd>S</kbd> 保存</span>
+    </div>
+  </section>
+</main>
+
+<script>
+"use strict";
+/* ------------------------------------------------------------------ *
+ * P0 极简前端：只调本地 /local/v1/*，不引用任何外部资源。
+ * 目的不是做产品 UI，而是把"建项目 → 导入 → 显示 → 拖框 → 保存 → 重启还在"
+ * 这条链路在真浏览器里跑通，作为 pywebview 外壳的验证载体。
+ * ------------------------------------------------------------------ */
+const API = "/local/v1";
+const state = {
+  projects: [], pid: null,
+  files: [], fid: null, file: null,
+  boxes: [],            // 编辑中的框：{vertices:[8 floats], content:""}
+  dirty: false,
+  health: null,
+  drawing: null,
+};
+
+const $ = (id) => document.getElementById(id);
+const el = {
+  hdot: $("hdot"), htxt: $("htxt"), hinfo: $("hinfo"),
+  projectName: $("projectName"), sourceLang: $("sourceLang"), createBtn: $("createBtn"),
+  projectList: $("projectList"), projectEmpty: $("projectEmpty"),
+  importBtn: $("importBtn"), fileInput: $("fileInput"),
+  fileList: $("fileList"), fileEmpty: $("fileEmpty"),
+  fileMeta: $("fileMeta"), stage: $("stage"), empty: $("empty"),
+  canvasWrap: $("canvasWrap"), pageImg: $("pageImg"), overlay: $("overlay"), preview: $("preview"),
+  undoBtn: $("undoBtn"), clearBtn: $("clearBtn"), saveBtn: $("saveBtn"),
+  statusMsg: $("statusMsg"),
+};
+
+/* ------------------------------- 工具 ------------------------------- */
+function status(msg, kind) {
+  el.statusMsg.textContent = msg;
+  el.statusMsg.className = "msg" + (kind ? " " + kind : "");
+}
+function errText(e) {
+  if (e && e.payload) {
+    if (typeof e.payload.message === "string") return e.payload.message;
+    if (Array.isArray(e.payload.detail)) {
+      return e.payload.detail.map(d => `${(d.loc || []).slice(1).join(".")}: ${d.msg}`).join("; ");
+    }
+  }
+  return (e && e.message) || String(e);
+}
+async function api(path, opts = {}) {
+  const res = await fetch(API + path, opts);
+  const text = await res.text();
+  let data = null;
+  if (text) { try { data = JSON.parse(text); } catch { data = text; } }
+  if (!res.ok) {
+    const err = new Error(typeof data === "string" ? data : (data && (data.message || data.detail)) || res.statusText);
+    err.status = res.status; err.payload = data;
+    throw err;
+  }
+  return data;
+}
+function fmtBytes(n) {
+  if (!n) return "0 B";
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  return (n / 1024 / 1024).toFixed(2) + " MB";
+}
+function btnState() {
+  const hasFile = !!state.fid;
+  el.undoBtn.disabled = !hasFile || state.boxes.length === 0;
+  el.clearBtn.disabled = !hasFile || state.boxes.length === 0;
+  el.saveBtn.disabled = !hasFile || state.boxes.length === 0 && !state.dirty;
+  el.importBtn.disabled = !state.pid;
+}
+
+/* ------------------------------ 健康检查 ---------------------------- */
+async function refreshHealth() {
+  try {
+    const h = await api("/health");
+    state.health = h;
+    el.hdot.className = "dot ok";
+    el.htxt.textContent = "本地服务正常 · 离线";
+    el.hinfo.textContent = `v${h.version} · 项目 ${h.counts.projects} / 页 ${h.counts.files} / 框 ${h.counts.boxes}`;
+    el.hinfo.title = `工作区: ${h.data_dir}\n本地库: ${h.db_path}\nstorage: ${h.storage.files} 个原图 (${fmtBytes(h.storage.bytes)})`;
+  } catch (e) {
+    el.hdot.className = "dot err";
+    el.htxt.textContent = "本地服务异常";
+    status("健康检查失败：" + errText(e), "err");
+  }
+}
+
+/* ------------------------------- 项目 ------------------------------- */
+async function loadProjects(selectPid) {
+  const data = await api("/workspace/projects");
+  state.projects = data.items || [];
+  renderProjects();
+  const target = selectPid || state.pid || (state.projects[0] && state.projects[0].pid);
+  if (target && state.projects.some(p => p.pid === target)) await selectProject(target);
+  else { state.pid = null; state.files = []; state.fid = null; renderFiles(); clearCanvas(); }
+}
+function renderProjects() {
+  el.projectList.innerHTML = "";
+  el.projectEmpty.hidden = state.projects.length > 0;
+  for (const p of state.projects) {
+    const li = document.createElement("li");
+    li.className = "item" + (p.pid === state.pid ? " active" : "");
+    const name = document.createElement("span");
+    name.className = "name"; name.textContent = p.name; name.title = p.pid;
+    const meta = document.createElement("span");
+    meta.className = "meta"; meta.textContent = p.source_language;
+    const x = document.createElement("button");
+    x.className = "x"; x.textContent = "×"; x.title = "删除项目（本地）";
+    x.onclick = async (ev) => {
+      ev.stopPropagation();
+      if (!confirm(`删除本地项目「${p.name}」？\n（只删本地记录，storage 里的原图默认保留）`)) return;
+      try {
+        const r = await api(`/workspace/projects/${p.pid}`, { method: "DELETE" });
+        status(`已删除项目「${p.name}」（${r.removed_files} 页）`, "ok");
+        if (state.pid === p.pid) { state.pid = null; state.fid = null; state.boxes = []; }
+        await loadProjects();
+        await refreshHealth();
+      } catch (e) { status("删除失败：" + errText(e), "err"); }
+    };
+    li.append(name, meta, x);
+    li.onclick = () => selectProject(p.pid);
+    el.projectList.appendChild(li);
+  }
+}
+async function createProject() {
+  const name = el.projectName.value.trim();
+  if (!name) { status("请先填项目名", "warn"); el.projectName.focus(); return; }
+  el.createBtn.disabled = true;
+  try {
+    const p = await api("/workspace/projects", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, source_language: el.sourceLang.value, target_languages: ["zh-Hans"] }),
+    });
+    el.projectName.value = "";
+    status(`已新建项目「${p.name}」· ${p.pid}`, "ok");
+    await loadProjects(p.pid);
+    await refreshHealth();
+  } catch (e) { status("新建失败：" + errText(e), "err"); }
+  finally { el.createBtn.disabled = false; }
+}
+async function selectProject(pid) {
+  state.pid = pid;
+  const p = state.projects.find(x => x.pid === pid);
+  try {
+    const detail = await api(`/workspace/projects/${pid}`);
+    if (p) {
+      const stats = detail.stats || {};
+      status(`项目「${detail.name}」· ${stats.files || 0} 页 · ${stats.boxes || 0} 框 · ${fmtBytes(stats.bytes)}`);
+    }
+  } catch (e) { /* 详情失败不阻塞 */ }
+  const data = await api(`/workspace/projects/${pid}/files`);
+  state.files = data.items || [];
+  state.fid = null; state.file = null; state.boxes = [];
+  renderProjects(); renderFiles(); clearCanvas(); btnState();
+  // 打开项目默认显示第一页（否则用户还得再点一次）
+  if (state.files.length) await selectFile(state.files[0].fid);
+}
+
+/* ------------------------------- 文件 ------------------------------- */
+function renderFiles() {
+  el.fileList.innerHTML = "";
+  el.fileEmpty.hidden = state.files.length > 0;
+  el.fileEmpty.textContent = state.pid ? "导入 png / jpg / webp…（可多选）" : "先建一个项目";
+  state.files.forEach((f, i) => {
+    const li = document.createElement("li");
+    li.className = "item" + (f.fid === state.fid ? " active" : "");
+    li.title = `${f.name}\n${f.width}×${f.height} · ${f.file_size_kb} KB\nsha256 ${f.sha256}`;
+    const name = document.createElement("span");
+    name.className = "name"; name.textContent = `${i + 1}. ${f.name}`;
+    const meta = document.createElement("span");
+    meta.className = "meta"; meta.textContent = `${f.width}×${f.height}`;
+    li.append(name, meta);
+    li.onclick = () => selectFile(f.fid);
+    el.fileList.appendChild(li);
+  });
+}
+async function selectFile(fid) {
+  state.fid = fid;
+  state.file = state.files.find(f => f.fid === fid) || null;
+  renderFiles();
+  if (!state.file) return;
+  el.empty.hidden = true;
+  el.canvasWrap.hidden = false;
+  el.pageImg.src = state.file.image_url + "?v=" + (state.file.sha256 || "");
+  el.fileMeta.textContent = `${state.file.name} · ${state.file.width}×${state.file.height} · ${state.file.file_size_kb} KB`;
+  try {
+    const data = await api(`/workspace/files/${fid}/boxes`);
+    state.boxes = (data.boxes || []).map(b => ({ vertices: b.vertices, content: b.content || "", slid: b.slid }));
+    state.dirty = false;
+    renderBoxes(); btnState();
+    status(`已载入 ${state.boxes.length} 个框（保存于 ${data.boxes.length ? new Date(data.boxes[0].updated_at).toLocaleString() : "—"}）`);
+  } catch (e) { status("读取框失败：" + errText(e), "err"); }
+}
+async function importFiles(fileList) {
+  if (!state.pid) { status("请先建项目 / 选中项目", "warn"); return; }
+  if (!fileList || !fileList.length) return;
+  const fd = new FormData();
+  for (const f of fileList) fd.append("files", f, f.name);
+  el.importBtn.disabled = true;
+  status(`正在导入 ${fileList.length} 张…`);
+  try {
+    const r = await api(`/workspace/projects/${state.pid}/files`, { method: "POST", body: fd });
+    const parts = [`新增 ${r.added.length} 张`];
+    if (r.skipped.length) parts.push(`跳过 ${r.skipped.length}`);
+    if (r.rejected.length) parts.push(`拒绝 ${r.rejected.length}（${r.rejected.map(x => x.name + ":" + x.reason).join("、")}）`);
+    status("导入完成：" + parts.join(" · "), r.rejected.length ? "warn" : "ok");
+    const firstNew = r.added.length ? r.added[0].fid : null;
+    await selectProject(state.pid);
+    if (firstNew) await selectFile(firstNew);
+    await refreshHealth();
+  } catch (e) { status("导入失败：" + errText(e), "err"); }
+  finally { el.importBtn.disabled = !state.pid; }
+}
+
+/* ------------------------------- 画布 ------------------------------- */
+function clearCanvas() {
+  el.pageImg.removeAttribute("src");
+  el.canvasWrap.hidden = true;
+  el.empty.hidden = false;
+  el.overlay.innerHTML = "";
+  el.preview.hidden = true;
+  el.fileMeta.textContent = "未选择页面";
+  btnState();
+}
+function renderBoxes() {
+  el.overlay.innerHTML = "";
+  state.boxes.forEach((b, i) => {
+    const v = b.vertices;
+    const div = document.createElement("div");
+    div.className = "box";
+    div.style.left = (v[0] * 100) + "%";
+    div.style.top = (v[1] * 100) + "%";
+    div.style.width = ((v[2] - v[0]) * 100) + "%";
+    div.style.height = ((v[5] - v[1]) * 100) + "%";
+    const idx = document.createElement("span");
+    idx.className = "idx"; idx.textContent = String(i + 1);
+    const del = document.createElement("button");
+    del.className = "del"; del.textContent = "×"; del.title = "删除这个框（记得保存）";
+    del.onclick = (ev) => { ev.stopPropagation(); state.boxes.splice(i, 1); state.dirty = true; renderBoxes(); btnState(); status("已删除 1 个框，点「保存框」落盘", "warn"); };
+    div.append(idx, del);
+    el.overlay.appendChild(div);
+  });
+}
+function normPoint(ev) {
+  const r = el.pageImg.getBoundingClientRect();
+  const x = Math.min(1, Math.max(0, (ev.clientX - r.left) / r.width));
+  const y = Math.min(1, Math.max(0, (ev.clientY - r.top) / r.height));
+  return [x, y];
+}
+function startDraw(ev) {
+  if (!state.fid || ev.button !== 0) return;
+  if (ev.target.closest && ev.target.closest(".del")) return;
+  ev.preventDefault();
+  const [x, y] = normPoint(ev);
+  state.drawing = { x0: x, y0: y, x1: x, y1: y };
+  el.preview.hidden = false;
+  el.preview.style.left = x * 100 + "%"; el.preview.style.top = y * 100 + "%";
+  el.preview.style.width = "0%"; el.preview.style.height = "0%";
+  try { el.overlay.setPointerCapture && el.overlay.setPointerCapture(ev.pointerId); } catch (_) { /* 合成长按/无指针捕获时忽略 */ }
+}
+function moveDraw(ev) {
+  if (!state.drawing) return;
+  const [x, y] = normPoint(ev);
+  state.drawing.x1 = x; state.drawing.y1 = y;
+  const l = Math.min(state.drawing.x0, x), t = Math.min(state.drawing.y0, y);
+  const w = Math.abs(x - state.drawing.x0), h = Math.abs(y - state.drawing.y0);
+  el.preview.style.left = l * 100 + "%"; el.preview.style.top = t * 100 + "%";
+  el.preview.style.width = w * 100 + "%"; el.preview.style.height = h * 100 + "%";
+}
+function endDraw(ev) {
+  if (!state.drawing) return;
+  const { x0, y0, x1, y1 } = state.drawing;
+  state.drawing = null;
+  el.preview.hidden = true;
+  const l = Math.min(x0, x1), t = Math.min(y0, y1), r = Math.max(x0, x1), b = Math.max(y0, y1);
+  if (r - l < 0.004 || b - t < 0.004) { status("框太小，已忽略（拖大一点）", "warn"); return; }
+  // 契约：归一化扁平 8 浮点 [l,t, r,t, r,b, l,b]，TL→TR→BR→BL（顺时针）
+  state.boxes.push({ vertices: [l, t, r, t, r, b, l, b], content: "" });
+  state.dirty = true;
+  renderBoxes(); btnState();
+  status(`已添加第 ${state.boxes.length} 个框（未保存）`, "warn");
+}
+async function saveBoxes() {
+  if (!state.fid) return;
+  el.saveBtn.disabled = true;
+  try {
+    const payload = { boxes: state.boxes.map((b) => ({ vertices: b.vertices, content: b.content || "" })) };
+    const data = await api(`/workspace/files/${state.fid}/boxes`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    state.boxes = (data.boxes || []).map(b => ({ vertices: b.vertices, content: b.content || "", slid: b.slid }));
+    state.dirty = false;
+    renderBoxes(); btnState();
+    status(`已保存 ${data.total} 个框（新增 ${data.created} / 更新 ${data.updated} / 删除 ${data.deleted}）· 重新打开仍在`, "ok");
+    await refreshHealth();
+  } catch (e) { status("保存失败：" + errText(e), "err"); }
+  finally { btnState(); }
+}
+
+/* ------------------------------- 事件 ------------------------------- */
+el.createBtn.onclick = createProject;
+el.projectName.addEventListener("keydown", (e) => { if (e.key === "Enter") createProject(); });
+el.importBtn.onclick = () => el.fileInput.click();
+el.fileInput.onchange = async () => { await importFiles(el.fileInput.files); el.fileInput.value = ""; };
+el.undoBtn.onclick = () => { state.boxes.pop(); state.dirty = true; renderBoxes(); btnState(); status("已撤销 1 个框（未保存）", "warn"); };
+el.clearBtn.onclick = () => { if (!state.boxes.length) return; state.boxes = []; state.dirty = true; renderBoxes(); btnState(); status("已清空框（未保存）", "warn"); };
+el.saveBtn.onclick = saveBoxes;
+el.overlay.addEventListener("pointerdown", startDraw);
+el.overlay.addEventListener("pointermove", moveDraw);
+el.overlay.addEventListener("pointerup", endDraw);
+el.overlay.addEventListener("pointercancel", () => { state.drawing = null; el.preview.hidden = true; });
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); if (!el.saveBtn.disabled) saveBoxes(); }
+});
+// 拖拽导入
+["dragover", "drop"].forEach((t) => window.addEventListener(t, (e) => e.preventDefault()));
+window.addEventListener("drop", (e) => { if (e.dataTransfer && e.dataTransfer.files.length) importFiles(e.dataTransfer.files); });
+
+/* ------------------------------- 启动 ------------------------------- */
+(async function boot() {
+  btnState();
+  await refreshHealth();
+  try { await loadProjects(); } catch (e) { status("加载项目失败：" + errText(e), "err"); }
+  setInterval(refreshHealth, 15000);
+})();
+</script>
+</body>
+</html>

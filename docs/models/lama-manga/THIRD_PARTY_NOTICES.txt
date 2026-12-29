@@ -1,0 +1,38 @@
+LaMa-Manga fp16 ONNX — third-party model notices
+=================================================
+
+Model file: lama-manga_fp16.onnx (weight-only FP16 export, single-input 1x4x512x512)
+
+Upstream chain
+--------------
+1. LaMa original model/code (Samsung Research / advimman)
+   https://github.com/advimman/lama — Apache License 2.0
+   ONNX export implementation: https://github.com/Carve-Photos/lama — Apache License 2.0
+2. Manga fine-tuned weights (AnimeMangaInpainting)
+   https://huggingface.co/dreMaz/AnimeMangaInpainting
+   Declared license: MIT (model card). The upstream repository provides no separate
+   LICENSE file/copyright line; this package attributes copyright to
+   "AnimeMangaInpainting authors (dreMaz)" and includes the MIT license text.
+   The model card states the weights are fine-tuned on 300k manga/anime style data.
+3. Manga ONNX conversion
+   https://huggingface.co/mayocream/lama-manga-onnx — Apache License 2.0 (model card)
+4. FP16/INT8 quantization repository (source of the shipped fp16 export)
+   https://huggingface.co/Liiesl/lama-manga-onnx-quant — Apache License 2.0 (model card)
+   Quantization/FFC notes derive from https://huggingface.co/g-ronimo/lama (Apache-2.0).
+
+MoeFlow uses the unmodified fp16 ONNX weights from Liiesl/lama-manga-onnx-quant
+(the weights are downloaded separately by the user and are not bundled in this repository).
+The host application does not modify the weights at runtime.
+
+License texts are provided in:
+- LICENSE-APACHE-2.0.txt
+- LICENSE-MIT-AnimeMangaInpainting.txt
+
+Runtime dependency: ONNX Runtime (MIT), https://github.com/microsoft/onnxruntime/blob/main/LICENSE
+
+Caveats for commercial distribution:
+- Upstream AnimeMangaInpainting declares MIT but does not provide a formal LICENSE file
+  or copyright notice; confirm/obtain the copyright line from the author for strict MIT compliance.
+- Training data provenance for the manga/anime fine-tune is not documented by the upstream
+  model card; obtain legal review before distributing/commercially using the model.
+- This file is engineering attribution, not legal advice.

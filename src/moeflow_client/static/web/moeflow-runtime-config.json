@@ -1,0 +1,3 @@
+{
+  "comment": "Default local runtime config (no overrides). Deployments may replace this file or serve their own at the same path. See src/configs.tsx."
+}

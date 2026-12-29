@@ -1,0 +1,279 @@
+# MoeFlow Client（萌翻 MoeFlow 桌面客户端）
+
+> **本地优先的漫画翻译工作台**：离线项目、OCR、LLM 翻译/校对、嵌字、PSD 导出与涂白；数据默认留在你的电脑。
+> A local-first manga translation desktop client for Windows. Version **0.4.1** (0.4.0 fix release / R31).
+
+[组织 masiro-moe](https://github.com/masiro-moe) · [Releases](https://github.com/masiro-moe/moeflow-client/releases) · [模型下载与许可](docs/models/README.md) · [0.4.1 发布说明](docs/RELEASE-v0.4.1.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
+
+> **本仓库不包含模型权重、用户数据、演示数据、测试用真实页面/字体库或任何密钥。** 客户端源码以 MIT 许可发布；第三方依赖、前端构建产物、字体与模型适用各自许可，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+>
+> Web 端与后端位于同组织的私有 monorepo [`masiro-moe/moeflow`](https://github.com/masiro-moe/moeflow)（当前为 **private**，访问需组织授权）。本仓库是独立、公开的桌面客户端源码仓库，可离线运行；在线登录/上传/同步需要你自己可访问的 MoeFlow 服务端。
+
+---
+
+## 0.4.1 更新摘要（R31）
+
+本版是 **0.4.0 的修正版**，主要变化：
+
+- **生成式修图算力设置**：设置页新增「生成式修图」页（位于框选、OCR 之后，本地限制之前），可选设备（自动 / CPU / DirectML）与 CPU 线程数；设置保存在本地 `<data_dir>/generative_settings.json`，不上传。当前 ONNX Runtime 的 DirectML 后端**不兼容 LaMa-Manga fp16**，自动模式会使用 CPU；显式选 DirectML 时如初始化/推理失败会回退 CPU。
+- **导出浏览显示偏好持久化**：左上「显示涂白 / 半透明涂白 / 隐藏涂白」「显示文本框标点」「显示/隐藏译文」现在跨页面、退出重进与重启保持；默认值不变（显示涂白、显示译文、文本框标点关闭）。
+- **掩膜确认弹窗修复**：重新生成生成式覆盖层时，低置信度掩膜确认与「跳过 / 覆盖」确认改为视口级弹窗，标题与按钮始终可见，目标列表自身滚动。
+- **流程预设 / 提示词 P0 修复**：保存与加载不再丢失 `options.glossary` 等字段；步骤配置 v3 的 prompt profile、base/task 覆盖与检查项可见且不丢字段；覆盖提示词库时给出告警。翻译提示词统一加入「按语义与语气适当换行」要求（JSON 契约不变）。
+- 版本号统一为 **0.4.1**（`moeflow_client.__version__` 与 `pyproject.toml`）。
+
+更早的 0.4.0 能力（R27–R30：hybrid 方法层、文本框标点预览、右栏简化、图层多选/删除/补回、导出设置精简、进入页面不再自动生成等）一并包含。详见 [0.4.1 发布说明](docs/RELEASE-v0.4.1.md) 与 [CHANGELOG](CHANGELOG.md)。
+
+## 这是什么
+
+MoeFlow Client 是 MoeFlow 的 Windows 桌面客户端：用 Python（FastAPI）+ pywebview/WebView2 作为本机外壳，复用 React 构建的 `frontend-v2` 界面。它把「本地工作区」放在第一位——不需要账号也能建项目、导入图片、框选、识别文本、翻译/校对、嵌字并导出；在配置了服务器之后，才通过本机反代把项目上传/同步到线上。
+
+它适合这样的工作流：
+
+1. 在本地项目里导入漫画页，自动或手动框选文本块；
+2. 用本地 OCR 或视觉 LLM 提取原文，用文本 LLM 批量翻译；
+3. 在翻译 / 校对 / 嵌字 / 全能四个模式里修正文本与样式；
+4. 导出 LabelPlus 文本、ZIP 合并包、逐语言 txt 或分层 PSD；
+5. 按需把项目上传到 MoeFlow 服务端（断点续传、幂等、可回滚）。
+
+## 功能概览
+
+- **离线工作区**：本地项目、页/原图、文本框（8 浮点 vertices，支持框内/框外类型）、原文、译文、校对；SQLite 持久化；关掉重开数据仍在。
+- **工作页四模式**：翻译 / 校对 / 嵌字 / 全能；本地项目设置、语言增删、4 套主题、Ctrl+Z 撤回（框操作）等。
+- **本地项目限额**：默认 1000 页 / 2048 MB，可按项目在本地设置中调整；超限导入会被拦截并给出明确提示。
+- **可选在线同步**：配置服务器 URL / 令牌后，本机进程将 `/api`、`/storage` 反代到线上；上传编排支持幂等建会话、断点续传、失败回滚（计划哈希 / 确认令牌）与进度查询。未配置时 `/api` 返回 501 `PROXY_OFFLINE`。
+- **自动化流水线**：图片总览页的「自动处理」可组合打标（本地框选 / 视觉 LLM）、提取文本（本地 OCR / 视觉 LLM）、翻译（文本 LLM）等步骤；支持预设、步骤配置、取消、按页报告与运行记录。
+- **本地 OCR**：PP-OCRv6 medium det + rec，支持韩语（PP-OCRv5 Korean mobile rec）与竖排/注音过滤；需要用户自备模型与可选的 ONNX Runtime。
+- **本地框选**：RT-DETRv2 comic text & bubble detector；异步任务，结果确认后写回文本框。
+- **本地 LLM**：Ollama / OpenAI 兼容端点（配置目录另含多家厂商默认值）；模型、参数、API Key 只存本机，可测试连接。
+- **字体与嵌字**：本地字体库管理、按框字体、字体替换方案、字体识别（假名/汉字候选）；字体识别需自备 Gakusan / Gakusan Kana 字体（见下文）。
+- **导出**：LabelPlus txt（原文 / 每语言译文）、ZIP 合并包、PSD 分层包（通过本机 Node.js 调用 `tools/psd-studio` CLI）。
+- **导出浏览与涂白**：可预览每页分层结果；支持 Safe 涂抹、hybrid 方法层、逐框图层管理/排序/显隐、生成式重涂（LaMa-Manga，实验性，可设算力）；PSD 导出按图层状态输出。
+- **本地数据目录可迁移**：可在客户端设置里修改数据目录，重启生效；空目标目录会复制现有数据，已有工作区可直接使用。
+
+## 系统要求
+
+- **Windows 10 / 11 x64**（主要支持与验证环境；ARM64 / 32 位不支持）。
+- **Python 3.11+**（源码运行）。
+- **Node.js 18+**（仅 PSD 导出 / psd-studio 需要；不在仓库内）。
+- 桌面窗口依赖 **Microsoft Edge WebView2 Runtime**（Win11 通常自带；Win10 可能需要安装）。没有 WebView2 时可用 `--serve-only` 在浏览器中运行。
+- 可选：ONNX Runtime（Windows 的 DirectML 版包含 CPU EP）用于 OCR / 框选 / 生成式重涂；或安装 CPU 版 `onnxruntime`。
+- 磁盘：除 Python/Node 依赖外，模型约 410 MiB；工作区图片/缓存另计。
+
+## 快速开始（源码运行）
+
+```powershell
+git clone https://github.com/masiro-moe/moeflow-client.git
+cd moeflow-client
+
+# 1) Python 虚拟环境与基础依赖
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -e .
+
+# 2) 可选：本地 OCR / 框选 / 生成式重涂的 ONNX Runtime
+#    Windows 推荐用 DirectML 版（含 CPU EP，OCR/框选可用 DML，LaMa 自动用 CPU）：
+.\.venv\Scripts\python.exe -m pip install -e ".[ocr]"
+#    只需要 CPU 版 onnxruntime 时，可改为：
+#    .\.venv\Scripts\python.exe -m pip install onnxruntime pyclipper opencv-python-headless PyYAML
+#    注意：onnxruntime 与 onnxruntime-directml 都提供 onnxruntime 模块，二选一即可，不要同时安装。
+
+# 3) 可选：PSD 导出所需的 psd-studio 依赖（node_modules 不入库）
+cd tools\psd-studio
+npm ci
+cd ..\..
+
+# 4) 可选：下载模型（不随仓库分发；约 410 MiB）
+.\scripts\download_models.ps1
+
+# 5) 启动（首次会初始化工作区）
+.\run.ps1
+# 或只起本机 HTTP 服务，在浏览器打开：
+.\.venv\Scripts\python.exe -m moeflow_client --serve-only --data-dir .\.demo
+```
+
+> 若 PowerShell 执行策略阻止运行脚本，可用：
+> `powershell -NoProfile -ExecutionPolicy Bypass -File .\run.ps1`
+> 或直接运行 `.venv\Scripts\python.exe -m moeflow_client`。
+>
+> `run.ps1` 在未指定 `-DataDir`、且没有数据目录指针时默认使用仓库内 `.demo/`；直接运行 `python -m moeflow_client` 未指定 `--data-dir` 时默认使用 `%LOCALAPPDATA%\MoeFlow`。`.demo/` 已被 `.gitignore` 忽略，不会进入版本库。
+
+启动后默认只监听本机 `127.0.0.1`。打开方式与端口会在终端打印；窗口模式入口为 `/ui/`。**不要把本机端口暴露到局域网/公网。**
+
+### 可选：字体识别所需的字体
+
+嵌字模式的旧版 Gakusan 候选需要 Morisawa **Gakusan / Gakusan Kana** 字体文件；本仓库**不包含**这些商业字体。请从合法渠道自备，并放在：
+
+```text
+fonts/Gakusan/       # 汉字候选
+fonts/Gakusan Kana/  # 假名候选
+```
+
+或设置 `MOEFLOW_FONT_RECOGNITION_KANJI_DIR` / `MOEFLOW_FONT_RECOGNITION_KANA_DIR`。`fonts/` 已被 `.gitignore` 忽略。缺失时字体识别会如实提示不可用，不影响其他功能。
+
+## 模型下载与许可（摘要）
+
+模型**不随仓库分发**。完整下载地址、修订、大小、SHA-256、目录结构与校验命令见 **[docs/models/README.md](docs/models/README.md)**；也可直接运行 `.\scripts\download_models.ps1` 下载并校验。**完整客户端便携安装包含上述模型，不随本 GitHub 仓库或 Release 发布**；GitHub Release 上的 0.4.1 升级包同样不含模型（见下文“版本、发布与校验”）。
+
+| 模型 | 用途 | 许可 | 上游 |
+| --- | --- | --- | --- |
+| RT-DETRv2 comic text and bubble detector | 框选 | Apache-2.0 | [ogkalu/comic-text-and-bubble-detector](https://huggingface.co/ogkalu/comic-text-and-bubble-detector) |
+| PP-OCRv6 medium det / rec | OCR 文本检测 / 识别 | Apache-2.0 | [PaddlePaddle/PP-OCRv6_medium_det_onnx](https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_det_onnx) / [PP-OCRv6_medium_rec_onnx](https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_rec_onnx) |
+| Korean PP-OCRv5 mobile rec | 韩语 OCR | Apache-2.0 | [PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx](https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx) |
+| LaMa-Manga fp16 ONNX（实验性） | 生成式重涂 | Apache-2.0 链 + AnimeMangaInpainting MIT 声明 | [Liiesl/lama-manga-onnx-quant](https://huggingface.co/Liiesl/lama-manga-onnx-quant) |
+
+- 模型按 **AS IS** 提供；Apache-2.0 不构成对训练数据权利的保证。LaMa-Manga 为实验性模型，上游训练数据披露不完整，**正式商业使用/再分发前请法务复核**。
+- 运行时默认在 `<repo>/models/` 查找模型；也可用 `MOEFLOW_DETECT_MODEL`、`MOEFLOW_OCR_MODEL_DIR`、`MOEFLOW_LAMA_MODEL` 覆盖。
+- 许可全文与逐项声明见 [docs/models/THIRD_PARTY_MODEL_NOTICES.md](docs/models/THIRD_PARTY_MODEL_NOTICES.md)。
+
+## 配置与本地数据
+
+### 服务器与本地 LLM
+
+可在 `<数据目录>/config.toml` 或环境变量中配置（详见 [`src/moeflow_client/config.py`](src/moeflow_client/config.py) 与代码注释）：
+
+```toml
+[server]
+url = "http://127.0.0.1:5000"   # 你的 MoeFlow 服务端地址；留空 = 纯离线（/api 返回 501）
+# token = "<JWT>"               # 也可用环境变量 MOEFLOW_SERVER_TOKEN；只存本地
+api_prefix = ""                 # 裸 Flask 直接暴露 /v1/* → 留空；nginx 在 /api/v1 → "/api"
+
+[llm]
+provider = "ollama"             # ollama | openai（OpenAI 兼容）
+base_url = "http://127.0.0.1:11434"
+model = "gemma4:E4B-Q6"
+temperature = 0.2
+think = false
+# api_key = "..."               # 仅 OpenAI 兼容端点需要；只存本地
+```
+
+- 客户端登录复用线上账号体系（邮箱/密码 + 验证码）；令牌只保存在本机进程与本机加密存储中（Windows 使用 DPAPI）。
+- **本地 LLM 配置与 API Key 不上传服务器**；但当你调用 LLM（尤其局域网/云端端点）时，图片/文本会发送到你所配置的端点，请自行确认该端点的隐私与合规性。
+- 只有你配置了服务器并执行登录/上传/同步时，项目数据才会发往该服务器。
+- 网页版与后端的接口/实现位于私有 monorepo；本仓库客户端对服务端协议做了兼容实现。
+
+### 本地数据目录
+
+- 默认/通过 `--data-dir` 指定；客户端设置里也可修改并在重启后生效（迁移或直接使用已有工作区）。
+- 典型内容：`app.db`（SQLite）、`storage/`（原图）、`cache/`（可清理缓存）、`exports/`（本地导出）、`config.toml`、`secrets.json`、`webview/`、`generative_settings.json` 等。
+- 数据目录内的内容属于你的本地数据：**不要提交、不要随包分发**。`.gitignore` 已忽略 `.demo/`、`.seed-test/`、`data/`、`*.db`、`config.toml`、`secrets.json` 等。
+- 导出/缓存文件可能包含漫画原图、译文与生成式结果；分享前请自行检查。
+
+## 目录结构
+
+```text
+moeflow-client/
+├─ README.md / LICENSE / THIRD_PARTY_NOTICES.md / CHANGELOG.md / SECURITY.md
+├─ pyproject.toml / requirements.txt / run.ps1
+├─ src/moeflow_client/                 # Python 客户端（FastAPI 本机服务 + 桌面外壳）
+│  ├─ app.py / __main__.py             # 应用工厂、窗口 / HTTP 启动
+│  ├─ api/                             # /local/v1/*、/api 反代、导出浏览、OCR、检测等路由
+│  ├─ upload/                          # 上传编排（会话 / journal / 回滚）
+│  ├─ llm/ / detect/ / ocr/ / fonts/   # 本地 LLM、RT-DETRv2、PP-OCR、字体识别
+│  ├─ automation/ / terms/             # 自动化步骤、术语库
+│  ├─ psd_export.py / whiten_*.py      # PSD 导出、涂白图层与生成式重涂
+│  └─ static/                          # P0 极简页 + web/（frontend-v2 构建，含 /ui 前缀）
+├─ scripts/                            # 演示数据、前端安装、冒烟、E2E、模型下载
+├─ tests/                              # pytest 测试（部分需自备模型/真实素材，缺则 skip）
+├─ docs/
+│  ├─ RELEASE-v0.4.1.md                # 发布说明
+│  ├─ ARCHITECTURE.md / DEVELOPMENT.md # 架构与开发说明
+│  ├─ models/                          # 模型下载表、许可与来源（不含权重）
+│  └─ licenses/                        # 构建产物字体（OFL）与前端直接依赖许可表
+├─ models/README.md                    # 仅说明；权重目录被 .gitignore 忽略
+└─ tools/psd-studio/                   # PSD 工具链（ISC）：CLI、lib、测试、依赖声明
+```
+
+## 构建与测试
+
+### Python 测试
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -e ".[test]"
+.\.venv\Scripts\python.exe -m pytest tests -q
+```
+
+- 测试以 ASGI 直连与本地 mock 为主，不联网、不启动浏览器。
+- **部分测试需要自备素材**：真实模型、真漫画页、真实 EPUB、Gakusan/真实字体库或本机 psd-studio/Node；缺少时对应测试会自动 skip（不会伪造通过）。公开仓库已移除用户数据类 fixtures 与依赖它们的测试（真实页面裁剪、字体库快照、OCR 页面捕获等）。
+- 需要 Node 的集成测试（如导出浏览真实预计算）会跳过，除非你已安装 psd-studio 依赖并能让客户端找到它（默认探测 `tools/psd-studio`，或设置 `MOEFLOW_PSD_STUDIO_DIR`）。
+
+### PSD 工具链测试
+
+```powershell
+cd tools\psd-studio
+npm ci
+npm test
+```
+
+- 公开仓库只带 CLI/核心库与测试；部分依赖私有 POC 样例的测试会 skip。
+- 测试会生成本地临时文件；不要提交 `out/` 等输出。
+
+### 前端静态构建
+
+`src/moeflow_client/static/web/` 已包含 0.4.1 的 R31 前端构建（不含 `.map`），可直接运行。若要从源码重建：
+
+1. 在 monorepo（`masiro-moe/moeflow`，私有）中构建 `frontend-v2`，得到 `build/`；
+2. 在客户端仓库执行：
+   ```powershell
+   .\.venv\Scripts\python.exe scripts\install_frontend_v2.py --source ..\moeflow\frontend-v2\build
+   ```
+   脚本会复制构建产物、重写 `/ui` 资源前缀、校验引用并写入 `moeflow-build.json`（默认跳过 `.map`；调试可加 `--with-maps`）。
+
+### 便携打包（维护者）
+
+本公开仓库**不包含**内部便携打包器（会打包 Python/Node 运行时、依赖与可选模型）。如需生成 Windows 便携包，请由维护者使用内部打包工具，并显式排除模型权重（`--without-models`）或单独提供不含模型的 overlay；**不要把模型权重提交到本仓库或 Release 源码包**。
+
+## 许可与第三方声明
+
+- **MoeFlow Client 代码**：MIT，Copyright (c) 2024 MoeFlow — 见 [`LICENSE`](LICENSE)。
+- **psd-studio**：ISC，Copyright (c) 2024 MoeFlow — 见 [`tools/psd-studio/LICENSE`](tools/psd-studio/LICENSE)。npm 依赖为 MIT / BSD-3-Clause 等。
+- **前端构建产物**：`frontend-v2` 为 MIT（Copyright (c) 2022 kozzzx）；其中内嵌的第三方 JS 依赖各自适用其许可（多数 MIT；Font Awesome Free 图标为 **CC-BY-4.0 AND MIT**，`@zip.js/zip.js`、`qs`、`react-intl` 为 BSD-3-Clause，`react-use` 为 Unlicense，`zod-to-json-schema` 为 ISC），见 [`docs/licenses/FRONTEND_DEPENDENCIES.md`](docs/licenses/FRONTEND_DEPENDENCIES.md)。
+- **字体**：构建产物中的 `Label-Number-*.ttf` 为 **ABeeZee** 子字体，SIL Open Font License 1.1 — 见 [`docs/licenses/ABeeZee-OFL.txt`](docs/licenses/ABeeZee-OFL.txt)。
+- **Python 依赖**：多数为 MIT / BSD / Apache-2.0；**PyMuPDF 为 AGPL-3.0 或 Artifex 商业许可**（PDF/电子书导入）——对外分发含该依赖的包前需履行 AGPL 义务或取得商业授权。
+- **模型**：见 [docs/models/README.md](docs/models/README.md) 与 [docs/models/THIRD_PARTY_MODEL_NOTICES.md](docs/models/THIRD_PARTY_MODEL_NOTICES.md)。模型权重不随仓库分发。
+- 完整汇总（含未随仓库分发的运行时说明）见 **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)**。
+
+> 再次强调：**“客户端代码 MIT”不等于“整个仓库仅 MIT”**。PyMuPDF 的 AGPL、Font Awesome 的 CC-BY-4.0、ABeeZee 的 OFL 以及各模型许可都需要在再分发时单独遵守。
+
+## 版本、发布与校验
+
+- 当前版本：**0.4.1**（0.4.0 修正版 / R31）。
+- 发布说明：[docs/RELEASE-v0.4.1.md](docs/RELEASE-v0.4.1.md)；变更记录：[CHANGELOG.md](CHANGELOG.md)。
+- **v0.4.1 Release 资产**：
+  - `MoeFlow-R15-patch-r31-nomodels.zip`（3,925,561 B；SHA-256 `95eb926610f09603cbcc8d939fff0b1ff9d8ef5fe51adacb0b4bdb880ce5250d`）—— **0.4.0 → 0.4.1 的无模型覆盖升级包**，适用于已安装 0.4.0 的用户；包内只有 `app/`、`BUILD-INFO.json`、`使用说明.txt`、`升级说明-R31.txt`、`overlay-r31-manifest.json`，**不含 models/runtime/tools/data**。同名 `.sha256` 随 Release 提供。
+  - GitHub 自动生成的 Source code (zip/tar.gz) 源码包，**不含模型权重**。
+  - **完整客户端便携包** `MoeFlow-R15-win-x64.zip`（约 658.7 MB，含模型）**不随 GitHub 发布**；如需完整安装包，请通过正式分发渠道获取。**请勿把含模型的完整包上传到公开 Release。**
+- **模型校验**：每个模型的大小与 SHA-256 在 [docs/models/README.md](docs/models/README.md)；`scripts/download_models.ps1` 会自动校验，或使用 `Get-FileHash -Algorithm SHA256` / `sha256sum` 对照。校验失败时不要使用该模型。
+- 本仓库为**源码发布**；当前未对可执行文件签名，GitHub tag 也未做 GPG 签名。请以本仓库与 GitHub Release 页面为准，警惕其他来源的二次打包。
+- 请勿在公开 issue 中粘贴令牌、Cookie、服务器地址、工作区数据或含个人信息的截图。
+
+## 已知限制与免责声明
+
+- 主要面向 **Windows 10/11 x64**；其他平台未做完整验证（psd-studio CLI 可在 macOS/Linux 运行，但客户端桌面外壳/PSD 自动探测未在此仓库承诺）。
+- **模型与字体不随仓库分发**；未下载模型时，OCR/框选/生成式功能会如实显示不可用；未准备 Gakusan 字体时字体识别不可用。
+- **LaMa-Manga 生成式重涂为实验性功能**；当前 ONNX Runtime 的 DirectML 后端对该模型不兼容（自动模式使用 CPU）；低置信度目标需要手动确认掩膜；生成式图层的缓存不随设备/线程变化自动失效。
+- **PyMuPDF 为 AGPL-3.0/商业双许可**；商业闭源分发前需要法务评估，或采用不依赖它的替代构建。
+- **前端源码位于私有 monorepo**；本仓库只包含构建产物。若要修改界面，需要 monorepo 访问权限后重新构建并同步 `static/web`。
+- 这是一个持续开发中的客户端，可能包含未完成的边界情况；请保留本地数据备份，重要项目先在副本上验证。
+- 本项目与 PaddleOCR、PaddlePaddle、RT-DETR、LabelPlus、Adobe、Font Awesome 等上游无隶属关系；相关名称为其各自权利人的商标或名称。
+- 除适用法律要求外，本软件按 **“AS IS”** 提供，不附带任何明示或默示担保；使用本软件处理素材、模型与分发成果的责任由使用者自行承担。
+
+## 链接
+
+- GitHub 组织：[`masiro-moe`](https://github.com/masiro-moe)
+- 服务端 / Web 前端 monorepo：[`masiro-moe/moeflow`](https://github.com/masiro-moe/moeflow)（**私有**）
+- 本仓库 Releases：<https://github.com/masiro-moe/moeflow-client/releases>
+- 问题反馈：<https://github.com/masiro-moe/moeflow-client/issues>
+
+---
+
+## English summary
+
+**MoeFlow Client** is a local-first manga translation desktop client for Windows (Python/FastAPI + pywebview/WebView2 + a React frontend build). It supports offline projects, image import, box editing, local OCR (PP-OCRv6 + Korean), RT-DETRv2 text detection, local/Ollama/OpenAI-compatible LLM workflows, translation/proofreading/typesetting modes, LabelPlus/ZIP/PSD export, whiten/overlay tools, and optional sync/upload to a configured MoeFlow server. Version **0.4.1** is the R31 fix release of 0.4.0.
+
+- **Model weights are NOT included.** Download them from the official Hugging Face URLs in [`docs/models/README.md`](docs/models/README.md) and verify SHA-256. RT-DETRv2 / PP-OCR models are Apache-2.0; LaMa-Manga is Apache-2.0 along its ONNX chain with an AnimeMangaInpainting MIT declaration (experimental; training-data provenance needs legal review before commercial use).
+- **Licensing is mixed**: client code is MIT, psd-studio is ISC, the frontend build is MIT with bundled third-party JS under their own licenses (Font Awesome icons are CC-BY-4.0 AND MIT; the bundled ABeeZee font is OFL-1.1), and **PyMuPDF is AGPL-3.0 or commercial**. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+- The web/backend monorepo [`masiro-moe/moeflow`](https://github.com/masiro-moe/moeflow) is private. This repository can run offline; online sync requires access to a MoeFlow server you configure.
+- This is source software without code-signed binaries. Do not expose the local client port to untrusted networks, and never commit your data directory, tokens, models, or user assets.
+
+No warranty; use at your own risk and review third-party / model licenses before redistribution.

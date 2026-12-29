@@ -1,0 +1,23 @@
+{
+  "name": "psd-studio",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "start": "node server.mjs --open",
+    "e2e": "node e2e/run-e2e.mjs",
+    "test": "node --test \"tests/*.test.mjs\"",
+    "cli": "node cli.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@napi-rs/canvas": "^1.2.1",
+    "adm-zip": "^0.6.1",
+    "ag-psd": "^34.2.8",
+    "jpeg-js": "^0.4.4",
+    "pngjs": "^7.0.0"
+  }
+}

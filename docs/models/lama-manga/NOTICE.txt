@@ -1,0 +1,19 @@
+LaMa-Manga fp16 ONNX (lama-manga_fp16.onnx)
+Local prototype/model for MoeFlow experimental generative inpainting.
+
+File: lama-manga_fp16.onnx
+Size: 108,818,588 bytes
+SHA-256: 043946afd8c66db5680a76266a4fd5269149a7a91f6d45357b63fb429e340e1e
+This repository does NOT bundle the weights; download the file from the source below.
+
+Source:
+- https://huggingface.co/Liiesl/lama-manga-onnx-quant (Apache-2.0)
+  derived from https://huggingface.co/mayocream/lama-manga-onnx (Apache-2.0)
+  fine-tuned from https://huggingface.co/dreMaz/AnimeMangaInpainting (MIT)
+  based on LaMa: https://github.com/advimman/lama (Apache-2.0)
+- ONNX export/quantization references: https://github.com/Carve-Photos/lama (Apache-2.0),
+  https://huggingface.co/g-ronimo/lama (Apache-2.0)
+
+License: Apache-2.0 along the ONNX/LaMa chain; AnimeMangaInpainting fine-tuned weights declared MIT.
+See THIRD_PARTY_NOTICES for license texts and attribution. This model is experimental;
+do not distribute without the accompanying licenses/notices and legal review.

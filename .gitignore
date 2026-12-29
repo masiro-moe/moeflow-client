@@ -1,0 +1,74 @@
+# OS / editors
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.swp
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local data / config / secrets (never commit)
+.demo/
+.seed-test/
+/data/
+config.toml
+data_location.txt
+data_migration.txt
+secrets.json
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Caches / logs / test outputs
+*.log
+*.tmp
+/artifacts/
+.smoke*/
+.ui-smoke*/
+.ui-smoke-v2/
+.ui-diagnose/
+.e2e-upload-real*/
+.e2e-output*.txt
+
+# Frontend source maps (built assets are tracked; maps are not)
+*.map
+
+# Model weights / downloads: never commit. Only this README is tracked.
+models/*
+!models/README.md
+*.onnx
+*.safetensors
+*.ckpt
+*.pth
+*.pt
+*.bin
+
+# User-supplied fonts for font recognition (not redistributed)
+/fonts/
+
+# Node
+node_modules/
+npm-debug.log*
+
+# psd-studio local outputs
+tools/psd-studio/out/
+tools/psd-studio/test-out/

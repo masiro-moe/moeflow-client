@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <!-- 图标/清单版本号：Web 静态服务对非 index 资源发 1 年缓存；更换图标时递增 ?v= 绕过旧缓存 -->
+    <link rel="icon" type="image/png" sizes="32x32" href="/ui/static/favicon.png?v=20261228" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, shrink-to-fit=no, viewport-fit=cover"/>
+    <meta name="theme-color" content="#000000" />
+    <meta name="description" content="MoeFlow" />
+    <link rel="apple-touch-icon" sizes="192x192" href="/ui/static/logo192.png?v=20261228" />
+    <link rel="manifest" href="/ui/static/manifest.json?v=20261228" />
+    <title>MoeFlow</title>
+    <script>
+      // 首屏主题兜底（纯视觉）：在 JS bundle 执行前先按上次选择标记 <html data-mf-theme>，
+      // 这样深色主题不会先闪一下白底。真正的配色由 src/theme/themes.ts 注入。
+      (function () {
+        try {
+          var key = localStorage.getItem('themeKey');
+          if (localStorage.getItem('themeFollowSystem') === '1') {
+            key =
+              window.matchMedia &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches
+                ? 'dark'
+                : 'default';
+          }
+          if (
+            key === 'default' ||
+            key === 'dark' ||
+            key === 'paper' ||
+            key === 'contrast'
+          ) {
+            document.documentElement.setAttribute('data-mf-theme', key);
+          }
+        } catch (e) {
+          /* 隐私模式等场景忽略，回落默认粉 */
+        }
+      })();
+    </script>
+    <script type="module" crossorigin src="/ui/assets/index-CwI4v4Sm.js"></script>
+    <link rel="modulepreload" crossorigin href="/ui/assets/base-5CEZG9fA.js">
+    <link rel="modulepreload" crossorigin href="/ui/assets/antd-C-2ABfQW.js">
+    <link rel="modulepreload" crossorigin href="/ui/assets/utils-FCKjzrYG.js">
+    <link rel="modulepreload" crossorigin href="/ui/assets/onlineApi-BMyajdep.js">
+    <link rel="modulepreload" crossorigin href="/ui/assets/output-CrOy_rT5.js">
+    <link rel="modulepreload" crossorigin href="/ui/assets/index-DwiJeebX.js">
+    <link rel="modulepreload" crossorigin href="/ui/assets/zip-reader-Djn8O4Ey.js">
+    <link rel="modulepreload" crossorigin href="/ui/assets/zip-fs-wasm-Bz7P-VMj.js">
+    <link rel="stylesheet" crossorigin href="/ui/assets/antd-h6Vbzdy0.css">
+    <link rel="stylesheet" crossorigin href="/ui/assets/index-BeHe8cZy.css">
+  </head>
+  <body>
+    <noscript>You need to enable JavaScript to run this app.</noscript>
+    <div id="root"></div>
+
+  </body>
+</html>
