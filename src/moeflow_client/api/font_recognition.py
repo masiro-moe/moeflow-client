@@ -22,6 +22,7 @@ import math
 import os
 import re
 import threading
+import time
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends
@@ -33,6 +34,7 @@ from ..db import Database
 from ..errors import ApiError
 from ..fonts import name as font_name
 from ..fonts import recognition as font_recognition
+from ..fonts import script_classify
 from ..storage import StorageManager
 from . import local_fonts as local_fonts_api
 from .deps import get_db, get_storage, require_source
@@ -160,8 +162,7 @@ def library_index(db: Database, *, kind: int = 1) -> dict[str, dict[str, Any]]:
     """kind=1 原文字体库 → `{family_key: {family, family_ja, font_ids:{weight: fiid}, weights}}`。
 
     识别候选的 `family_key`（`g-otfshingopro` / `g-otfantiquestd` …）与字体库 `family_key` 同口径
-    （`norm_family(family_en)`）；把 Gakusan / Gakusan Kana 录入字体库后，
-    候选就能按 key 命中字体库 family。
+    （`norm_family(family_en)`）；把 Gakusan / Gakusan Kana 导入原文字体库后，候选就能按 key 命中字体库 family。
 
     task-265：`kind=2` → 备选替换字体库（同样结构；`_attach_library` 两种库都查）。
     """
@@ -248,7 +249,8 @@ def library_font_catalog(
     - 假名专用（script_scope=1 或 taxonomy=5）→ group=`library_kana`（走假名组合逻辑）；
       其余 → group=`library`（整句 single 候选）。
 
-    返回 `(faces, meta)`。库为空 → `([], meta)`，调用方回退旧 Gakusan 目录（无库字体时的兜底）。
+    返回 `(faces, meta)`。库为空/无可定位文件 → `([], meta)`，调用方回退字体目录
+    （系统/用户字体目录，或用户显式设置的原文字体目录；见 `resolve_candidate_pool`）。
     """
     rows = db.query_all(
         "SELECT fiid, kind, family, family_ja, family_key, weight_key, ps_names_json, "
@@ -304,7 +306,7 @@ def library_font_catalog(
             for root_info in scanned.get("roots") or []:
                 if int(root_info.get("kind") or 0) == kind and root_info.get("directory"):
                     root_fallbacks.setdefault(kind, str(root_info["directory"]))
-        except Exception:  # noqa: BLE001 - 目录状态异常按空处理（还会回退 Gakusan）
+        except Exception:  # noqa: BLE001 - 目录状态异常按空处理（还会回退字体目录）
             entries = []
         scanned_by_kind[kind] = entries
         meta["scanned_entries"][str(kind)] = len(entries)
@@ -444,6 +446,357 @@ def library_font_catalog(
         {str(r["family_key"] or "") for r in rows if int(r["kind"] or 0) == 2 and str(r["fiid"]) not in assigned}
     )
     return faces, meta
+
+
+# ---------------------------------------------------------------------------
+# round-32：默认字体回退 —— 系统/用户字体目录（或用户设置的字体目录）→ 库形态候选
+# ---------------------------------------------------------------------------
+#: 字体 family 末尾的字重词（`Yu Gothic Medium` → `Yu Gothic` + `Medium`）：
+#: 系统字体常把字重写进 family 名，这里拆出来并归一到界面档位 L/R/M/B/H，避免同一 family
+#: 在候选里按「Yu Gothic / Yu Gothic Medium / Yu Gothic Light」拆成多个家族。
+_WEIGHT_SUFFIX_RE = re.compile(
+    r"\s+(?P<w>Extra\s*Light|Ultra\s*Light|Semi\s*Light|Semi\s*Bold|Demi\s*Bold|"
+    r"Extra\s*Bold|Ultra\s*Bold|Extra\s*Black|Ultra\s*Black|Semilight|Semibold|Demibold|"
+    r"Thin|Light|Regular|Book|Roman|Normal|Medium|Bold|Black|Heavy)\s*$",
+    re.IGNORECASE,
+)
+#: 日文字体 family 名（平假名/片假名/汉字/兼容汉字）判定；用来从扫描到的多语言 family_names
+#: 里挑日文显示名（如 `游ゴシック` / `ＭＳ ゴシック`）与英文名（`Yu Gothic` / `MS Gothic`）。
+_JP_FAMILY_NAME_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]")
+_DIRECTORY_FONT_EXTS = (".ttf", ".ttc", ".otf", ".otc")
+
+
+def _env_gakusan_configured() -> bool:
+    """是否显式设置了旧 Gakusan 兼容环境变量（非默认路径）。"""
+    return bool(
+        (os.environ.get(font_recognition.ENV_KANJI_DIR) or "").strip()
+        or (os.environ.get(font_recognition.ENV_KANA_DIR) or "").strip()
+    )
+
+
+def _split_weight_suffix(name: str) -> tuple[str, str]:
+    """`Yu Gothic Medium` → (`Yu Gothic`, `Medium`)；无字重后缀 → 原名 + 空串。"""
+    text = str(name or "").strip()
+    match = _WEIGHT_SUFFIX_RE.search(text)
+    if not match:
+        return text, ""
+    base = text[: match.start()].strip()
+    if not base:
+        return text, ""
+    return base, re.sub(r"\s+", " ", match.group("w")).strip()
+
+
+def _weight_letter_from_token(token: str) -> str:
+    """字重词 → L/R/M/B/H；未知 → ""。"""
+    key = re.sub(r"[\s_-]+", "", str(token or "").lower())
+    if key in ("thin", "extralight", "ultralight", "semilight", "light"):
+        return "L"
+    if key in ("regular", "book", "roman", "normal"):
+        return "R"
+    if key == "medium":
+        return "M"
+    if key in ("semibold", "demibold", "bold"):
+        return "B"
+    if key in ("extrabold", "ultrabold", "black", "heavy", "extrablack", "ultrablack"):
+        return "H"
+    return ""
+
+
+def _weight_label_from_numeric(value: Any) -> str:
+    """OS/2 usWeightClass → 可读字重名（无值/非法 → ""）。"""
+    try:
+        weight = int(float(value))
+    except (TypeError, ValueError):
+        return ""
+    if weight <= 150:
+        return "Thin"
+    if weight <= 250:
+        return "ExtraLight"
+    if weight <= 350:
+        return "Light"
+    if weight <= 450:
+        return "Regular"
+    if weight <= 550:
+        return "Medium"
+    if weight <= 650:
+        return "Semibold"
+    if weight <= 750:
+        return "Bold"
+    if weight <= 850:
+        return "ExtraBold"
+    return "Black"
+
+
+def _directory_family_names(entry: dict[str, Any]) -> tuple[str, str, str]:
+    """扫描条目 → (family_ja, family_en, weight_token)。
+
+    扫描条目来自 `local_fonts._scan_font_directory()`：family_names 为多语言/多 nameID 的并集。
+    优先取含日文字符的作为显示名、不含的作为英文名；再去掉末尾字重词。
+    """
+    raw_names = [str(n).strip() for n in (entry.get("family_names") or []) if str(n).strip()]
+    if not raw_names:
+        raw_names = [str(n).strip() for n in (entry.get("full_names") or []) if str(n).strip()]
+    if not raw_names:
+        stem = os.path.splitext(os.path.basename(str(entry.get("file") or "")))[0]
+        raw_names = [stem] if stem else []
+    ja_raw = next((name for name in raw_names if _JP_FAMILY_NAME_RE.search(name)), "")
+    en_raw = next((name for name in raw_names if not _JP_FAMILY_NAME_RE.search(name)), "")
+    if not en_raw:
+        en_raw = ja_raw
+    if not ja_raw:
+        ja_raw = en_raw
+    en_base, en_weight = _split_weight_suffix(en_raw)
+    ja_base, ja_weight = _split_weight_suffix(ja_raw)
+    return (ja_base or ja_raw), (en_base or en_raw), (en_weight or ja_weight)
+
+
+def _directory_face_group(entry: dict[str, Any]) -> str | None:
+    """扫描条目的 cmap 分类 → 候选池 group（`library` 正文 / `library_kana` 假名专用）。
+
+    与 `fonts/script_classify.py` 同口径（BODY_MIN_KANJI=500 / KANA_MIN_GLYPHS=40）；
+    额外收录「有≥40 假名 + 少量汉字」的 unknown（小字库/汉字不全的日文字体），
+    由识别阶段按实际字符 cmap 覆盖再过滤（cover_fonts）。拉丁/韩文等无假名字体 → None（不进候选）。
+    """
+    script = entry.get("script") or {}
+    kind = str(script.get("kind") or "unknown")
+    kana = int(script.get("kana_glyphs") or 0)
+    kanji = int(script.get("kanji_glyphs") or 0)
+    min_kana = int(script_classify.KANA_MIN_GLYPHS)
+    if kind == "kana_only" or (kind == "unknown" and kana >= min_kana and kanji == 0):
+        return "library_kana"
+    if kind == "body" or (kind == "unknown" and kana >= min_kana and kanji > 0):
+        return "library"
+    return None
+
+
+def _directory_context(db: Database) -> tuple[dict[str, Any], bool]:
+    """读取字体目录设置 → (生效路径, 是否显式设置了原文目录)。
+
+    显式 = `font_directory_v2.original` 或 `font_directory_v2.all` 非空（旧 `font_directory`
+    已由 local_fonts 读成 all）。只设置了替换目录 → 原文目录仍是默认系统/用户字体目录。
+    """
+    paths = local_fonts_api._font_directory_paths(db, None)  # type: ignore[arg-type]
+    configured = paths.get("configured") or {}
+    explicit = bool(
+        str(configured.get("original") or "").strip()
+        or str(configured.get("all") or "").strip()
+    )
+    return paths, explicit
+
+
+def directory_font_catalog(
+    db: Database,
+    *,
+    paths: dict[str, Any] | None = None,
+    explicit: bool | None = None,
+) -> tuple[list[font_recognition.CatalogFont], dict[str, Any]]:
+    """round-32：把生效的原文字体目录（系统+用户 / 用户设置目录）扫描成**库形态**候选 face。
+
+    - 复用 `local_fonts._scan_font_directories()` 的扫描与元数据缓存（不新增第二套目录配置/扫描）；
+    - cmap 位图复用 `_library_cmap_bits()`（仅对进入候选的 face 读一次并缓存）；
+    - body → group=`library`（整句/正文）；kana_only → group=`library_kana`（假名专用）；
+    - `library_kind=0`：非 font_identity 行映射（外部目录候选）；`_attach_library` 会标 in_library=false；
+    - 显式目录不存在 / 无可用字体 → `RecognitionError`，message 准确指向该目录并提示可留空用系统字体；
+    - 默认目录不存在/无可识别字体 → 同样给出明确错误（不再回退/检查旧版 Gakusan 目录）。
+    """
+    if paths is None or explicit is None:
+        paths, explicit = _directory_context(db)
+    configured = paths.get("configured") or {}
+    roots = [
+        str(root)
+        for root in (paths.get("original_roots") or [paths.get("original") or ""])
+        if str(root)
+    ]
+    configured_dir = str(configured.get("original") or configured.get("all") or "").strip()
+    source = "directory" if explicit else "system"
+    started = time.perf_counter()
+    roots_display = roots
+
+    existing = [root for root in roots if os.path.isdir(root)]
+    if not existing:
+        detail = "；".join(roots) if roots else "（未解析到字体目录）"
+        if explicit:
+            message = (
+                f"已设置的原文字体目录不存在：{detail}。"
+                "请在「字库管理 → 字体目录设置」检查原文字体文件夹；"
+                "或将原文字体文件夹留空以使用系统字体目录。"
+            )
+        else:
+            message = (
+                f"系统字体目录不存在：{detail}。"
+                "请确认系统字体已安装，或在「字库管理 → 字体目录设置」中设置可用的字体文件夹。"
+            )
+        raise font_recognition.RecognitionError(
+            "FONT_RECOGNITION_FONTS_MISSING",
+            message,
+            503,
+            missing=roots,
+            directories=roots,
+            configured_dir=configured_dir,
+            source=source,
+        )
+
+    scanned = local_fonts_api._scan_font_directories(db, None, kind=1, refresh=False)
+    entries = list(scanned.get("fonts") or [])
+    root_states = [
+        root for root in (scanned.get("roots") or []) if int(root.get("kind") or 0) == 1
+    ]
+    roots_display = [str(item.get("directory") or "") for item in root_states if item.get("directory")]
+    root_fallback = roots_display[0] if roots_display else existing[0]
+
+    faces: list[font_recognition.CatalogFont] = []
+    seen: set[tuple[str, str, str]] = set()
+    skipped_cmap = 0
+    for entry in entries:
+        rel = str(entry.get("file") or "").replace("\\", "/")
+        if not rel:
+            continue
+        ext = os.path.splitext(rel)[1].lower()
+        if ext not in _DIRECTORY_FONT_EXTS:
+            continue  # woff/woff2 不能交给 Pillow/FreeType 做模板渲染
+        if entry.get("italic") and ext != ".ttc":
+            # 独立斜体文件不进默认候选池（避免稀释）；TTC 的 italic 是「任一面斜体」的合并标记
+            #（如 meiryo.ttc 内含 Meiryo-Italic），不能据此跳过整个集合。
+            continue
+        group = _directory_face_group(entry)
+        if group is None:
+            continue
+        family_ja, family_en, weight_token = _directory_family_names(entry)
+        if not family_en:
+            continue
+        family_key = font_recognition._family_key_from_en(family_en)
+        numeric_weight = entry.get("weight")
+        weight = (
+            _weight_letter_from_token(_weight_label_from_numeric(numeric_weight))
+            or _weight_letter_from_token(weight_token)
+            or "R"
+        )
+        weight_raw = weight_token or _weight_label_from_numeric(numeric_weight) or weight
+        dedupe_key = (family_key, weight, group)
+        if dedupe_key in seen:
+            continue
+        root = str(entry.get("root") or root_fallback)
+        path = os.path.join(root, *rel.split("/"))
+        bits = _library_cmap_bits(path, int(entry.get("size") or 0), int(entry.get("mtime") or 0))
+        if bits is None:
+            skipped_cmap += 1
+            continue
+        seen.add(dedupe_key)
+        ps_names = list(entry.get("ps_names") or [])
+        faces.append(
+            font_recognition.CatalogFont(
+                path=path,
+                file=rel,
+                group=group,
+                family=family_ja or family_en,
+                family_en=family_en,
+                family_key=family_key,
+                variant_family=family_ja or family_en,
+                variant_family_en=family_en,
+                is_jo=False,
+                weight=weight,
+                weight_raw=weight_raw,
+                ps_name=str(ps_names[0]) if ps_names else "",
+                cmap_bits=bits,
+                library_kind=0,
+            )
+        )
+
+    if not faces:
+        target = configured_dir if explicit else "；".join(roots_display or roots)
+        if explicit:
+            message = (
+                f"原文字体目录里没有可用于字体识别的日文/中文字体（OTF/TTF/TTC）：{target}。"
+                "请在「字库管理 → 字体目录设置」检查原文字体文件夹；"
+                "或将原文字体文件夹留空以使用系统字体目录。"
+            )
+        else:
+            message = (
+                f"系统字体目录里没有可用于字体识别的日文/中文字体（OTF/TTF/TTC）：{target}。"
+                "请确认系统字体已安装，或在「字库管理 → 字体目录设置」中设置可用的字体文件夹。"
+            )
+        raise font_recognition.RecognitionError(
+            "FONT_RECOGNITION_FONTS_EMPTY",
+            message,
+            503,
+            directories=roots_display or roots,
+            configured_dir=configured_dir,
+            source=source,
+        )
+
+    body_faces = [face for face in faces if face.group == "library"]
+    kana_faces = [face for face in faces if face.group == "library_kana"]
+    meta: dict[str, Any] = {
+        "mode": source,
+        "candidate_source": source,
+        "source": source,
+        "configured": bool(explicit),
+        "configured_dir": configured_dir,
+        "roots": roots_display or existing,
+        "directories": roots_display or existing,
+        "rows": 0,
+        "font_count": 0,
+        "faces": len(faces),
+        "kind1_faces": 0,
+        "kind2_faces": 0,
+        "body_faces": len(body_faces),
+        "kana_faces": len(kana_faces),
+        "body_families": len({face.family_key for face in body_faces}),
+        "kana_families": len({face.family_key for face in kana_faces}),
+        "matched_rows": 0,
+        "unmatched_rows": 0,
+        "scanned_entries": len(entries),
+        "skipped_cmap": skipped_cmap,
+        "truncated": bool(scanned.get("truncated")),
+        "truncated_reason": scanned.get("truncated_reason"),
+        "include_subfolders": bool(
+            (paths.get("include_subfolders") or {}).get("original", True)
+        ),
+        "elapsed_ms": int((time.perf_counter() - started) * 1000),
+    }
+    return faces, meta
+
+
+def resolve_candidate_pool(
+    db: Database,
+) -> tuple[list[font_recognition.CatalogFont], dict[str, Any]]:
+    """字体识别候选池解析（单框 / 批量 / health 共用；**不抛异常**以外的目录错误）。
+
+    优先级：
+    1. 字体库驱动（font_identity kind=1/2 + 可定位字体文件）—— 保持既有识别质量与库映射；
+    2. 用户**显式**设置原文字体目录（`font_directory_v2.original` / `all` / 旧 `font_directory`）
+       → 扫描该目录（不要求 font_identity 行匹配；缺目录/无字体 → 明确指向该目录的错误）；
+    3. 显式设置 Gakusan 兼容环境变量 → 旧双目录（`candidate_source="gakusan"`）；
+    4. 默认 → 系统字体目录 + 存在的当前用户字体目录（`candidate_source="system"`）。
+
+    返回 `(faces, meta)`：`faces` 为空且 source=`gakusan` 时，调用方让 `recognize_text`
+    走旧 `load_catalog()`（仅显式 env）；其余情况 `faces` 为库形态候选（`library_kind=0`）。
+    """
+    try:
+        faces, meta = library_font_catalog(db)
+    except Exception as exc:  # noqa: BLE001 - 库索引异常仍可回退字体目录
+        faces, meta = [], {
+            "mode": "library",
+            "candidate_source": "library",
+            "faces": 0,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    if faces:
+        meta = {**meta, "mode": "library", "candidate_source": "library"}
+        return faces, meta
+
+    paths, explicit = _directory_context(db)
+    if not explicit and _env_gakusan_configured():
+        kanji_dir, kana_dir = font_recognition.font_dirs()
+        return [], {
+            "mode": "gakusan",
+            "candidate_source": "gakusan",
+            "faces": 0,
+            "kanji_dir": kanji_dir,
+            "kana_dir": kana_dir,
+            "note": "检测到显式 Gakusan 兼容环境变量（MOEFLOW_FONT_RECOGNITION_KANJI_DIR / KANA_DIR）；使用旧双目录候选。",
+        }
+    return directory_font_catalog(db, paths=paths, explicit=explicit)
 
 
 def kana_pair_map(db: Database) -> dict[str, str]:
@@ -617,11 +970,26 @@ def _attach_library(db: Database, result: dict[str, Any]) -> dict[str, Any]:
     }
     warnings = result.setdefault("warnings", [])
     if missing_families:
+        source = str((result.get("library_catalog") or {}).get("candidate_source") or "library")
+        only_gakusan_missing = all(
+            family_key.startswith(("g-otf", "g-otfjo")) for family_key in missing_families
+        )
+        if source in ("system", "directory") or not only_gakusan_missing:
+            hint = "可在「字库管理」导入对应字体后再识别。"
+            if source in ("system", "directory"):
+                hint = "候选来自本机字体目录（系统/用户字体目录或字体目录设置），" + hint
+        else:
+            hint = (
+                "可先将 Gakusan / Gakusan Kana 字库导入原文字体库后重试。"
+            )
+        missing_text = "、".join(missing_families[:8])
+        if len(missing_families) > 8:
+            missing_text += f" 等 {len(missing_families)} 个"
         warnings.append(
             "候选字体未录入原文字体库（kind=1）/ 备选替换字体库（kind=2）："
-            + "、".join(missing_families)
+            + missing_text
             + " → 点选后只能填原字体名/字重，不会自动带出替换字体；"
-            "可先将 Gakusan / Gakusan Kana 字库导入原文字体库后重试。"
+            + hint
         )
     if missing_weight:
         warnings.append(
@@ -637,15 +1005,53 @@ def _attach_library(db: Database, result: dict[str, Any]) -> dict[str, Any]:
 def recognition_health(db: Database) -> dict[str, Any]:
     """候选池状态（单框 health 与批量识别共用；不抛异常）。
 
-    task-265：库驱动优先 —— `library` 字段报告原文字体库(kind=1)+备选替换字体库(kind=2) 可定位的
-    faces/families；库里有字体文件时 `candidate_source="library"`、`ok=true`（**不需要** F: Gakusan
-    硬编码目录）；库内无字体时才回退旧 Gakusan 目录（`candidate_source="gakusan"`）。
+    候选来源优先级（round-32，与 `resolve_candidate_pool` 一致）：
+    - `library`：原文字体库(kind=1)+备选替换字体库(kind=2) 能按字体目录定位到文件；
+    - `directory`：用户显式设置的原文字体目录（目录不存在/无字体 → ok=false + 指向该目录的错误）；
+    - `gakusan`：显式设置旧 Gakusan 兼容环境变量（非默认）；
+    - `system`：默认系统字体目录 + 存在的当前用户字体目录。
+    默认流程不再检查旧版硬编码的 Gakusan 目录。
     """
-    base = font_recognition.catalog_health()
     try:
-        faces, meta = library_font_catalog(db)
+        faces, meta = resolve_candidate_pool(db)
+    except font_recognition.RecognitionError as exc:
+        faces = []
+        meta = {
+            "mode": "error",
+            "candidate_source": "none",
+            "faces": 0,
+            "code": exc.code,
+            "message": exc.message,
+        }
+        for key in ("missing", "directories", "configured_dir", "source"):
+            if key in exc.extra:
+                meta[key] = exc.extra[key]
     except Exception as exc:  # noqa: BLE001 - health 不抛异常
-        faces, meta = [], {"mode": "library", "error": f"{type(exc).__name__}: {exc}", "faces": 0}
+        faces = []
+        meta = {
+            "mode": "error",
+            "candidate_source": "none",
+            "faces": 0,
+            "code": "FONT_RECOGNITION_FONTS_UNAVAILABLE",
+            "message": f"字体识别候选池不可用：{type(exc).__name__}: {exc}",
+        }
+    candidate_source = str(meta.get("candidate_source") or "none")
+    if candidate_source == "gakusan":
+        base = font_recognition.catalog_health()
+    else:
+        base = {
+            "ok": False,
+            "engine": font_recognition.ENGINE,
+            "kanji_dir": "",
+            "kana_dir": "",
+            "kanji_dir_exists": False,
+            "kana_dir_exists": False,
+            "kanji_fonts": 0,
+            "kana_fonts": 0,
+            "kanji_families": 0,
+            "kana_families": 0,
+            "message": "",
+        }
     body_faces = [f for f in faces if f.group == "library"]
     kana_faces = [f for f in faces if f.group == "library_kana"]
     meta["body_families"] = len({f.family_key for f in body_faces})
@@ -670,7 +1076,9 @@ def recognition_health(db: Database) -> dict[str, Any]:
         "combo_kinds": list(font_recognition.KIND_GROUP_ORDER),
     }
     base["library"] = meta
-    base["candidate_source"] = "library" if faces else "gakusan"
+    base["candidate_source"] = candidate_source
+    if candidate_source == "gakusan":
+        return base
     if faces:
         base["ok"] = True
         base["code"] = ""
@@ -678,27 +1086,47 @@ def recognition_health(db: Database) -> dict[str, Any]:
         base["kana_fonts"] = len(kana_faces)
         base["kanji_families"] = meta["body_families"]
         base["kana_families"] = meta["kana_families"]
-        base["message"] = (
-            f"可用（字体库驱动）：原文字体库 kind=1 {meta.get('kind1_faces', 0)} faces / "
-            f"备选替换字体库 kind=2 {meta.get('kind2_faces', 0)} faces；"
-            f"整句候选池 {meta['body_families']} families + 假名专用 {meta['kana_families']} families"
-        )
+        roots = [str(root) for root in (meta.get("roots") or []) if root]
+        if roots:
+            base["kanji_dir"] = roots[0]
+            base["kana_dir"] = roots[0]
+            base["kanji_dir_exists"] = os.path.isdir(roots[0])
+            base["kana_dir_exists"] = os.path.isdir(roots[0])
+        if candidate_source == "library":
+            base["message"] = (
+                f"可用（字体库驱动）：原文字体库 kind=1 {meta.get('kind1_faces', 0)} faces / "
+                f"备选替换字体库 kind=2 {meta.get('kind2_faces', 0)} faces；"
+                f"整句候选池 {meta['body_families']} families + 假名专用 {meta['kana_families']} families"
+            )
+        else:
+            label = "系统/用户字体目录" if candidate_source == "system" else "原文字体目录"
+            base["message"] = (
+                f"可用（{label}）：正文候选 {meta['body_families']} families / {len(body_faces)} faces；"
+                f"假名专用 {meta['kana_families']} families / {len(kana_faces)} faces"
+                + (f"；目录：{'；'.join(roots)}" if roots else "")
+            )
+        return base
+    base["code"] = str(meta.get("code") or "FONT_RECOGNITION_FONTS_MISSING")
+    base["message"] = str(
+        meta.get("message")
+        or "字体识别候选不可用：请检查系统字体目录，或在「字库管理 → 字体目录设置」中设置原文字体文件夹。"
+    )
     return base
 
 
 @router.get("/recognize/health", summary="字体识别字体目录 / 候选规模（本地）")
 def font_recognize_health(db: Database = Depends(get_db)) -> dict[str, Any]:
-    """候选池 health（库驱动；库空时回退 Gakusan 目录）。"""
+    """候选池 health（库驱动优先；默认回退系统/用户字体目录，或用户设置的原文字体目录）。"""
     return recognition_health(db)
 
 
-@router.post("/recognize", summary="根据原文 + 框选画面识别字体（Gakusan / Gakusan Kana 候选）")
+@router.post("/recognize", summary="根据原文 + 框选画面识别字体（字体库 / 系统字体目录候选）")
 def recognize_font(
     payload: FontRecognizeIn,
     db: Database = Depends(get_db),
     storage: StorageManager = Depends(get_storage),
 ) -> dict[str, Any]:
-    """只读：source 原文 + vertices 裁剪 → 候选（假名 = Gakusan Kana；汉字 = Gakusan）。"""
+    """只读：source 原文 + vertices 裁剪 → 候选（假名专用 / 正文；来源见 `catalog.candidate_source`）。"""
     slid = payload.source_id.strip()
     source = require_source(db, slid)  # 非 s_<ULID> → 400；不存在 → 404 SOURCE_NOT_FOUND
     fid = str(source["fid"])
@@ -746,14 +1174,13 @@ def recognize_font(
         )
     crop = image.crop((bbox_px[0], bbox_px[1], bbox_px[2], bbox_px[3]))
 
-    # task-265：候选池 = 字体库（kind=1 原文 + kind=2 备选替换）+ font_directory 设置的字体文件；
-    # 库内没有可定位字体时才回退旧 Gakusan 目录（load_catalog）。
+    # task-265 / round-32：候选池 = 字体库（kind=1 原文 + kind=2 备选替换）+ 字体目录设置定位到的文件；
+    # 库内没有可定位字体时回退：显式原文字体目录 → 显式 Gakusan env → 系统/用户字体目录。
     try:
-        library_faces, library_meta = library_font_catalog(db)
-    except Exception:  # noqa: BLE001 - 索引失败按空处理，回退旧目录
-        library_faces, library_meta = [], {"mode": "library", "faces": 0}
-    if not library_faces:
-        library_meta = {**library_meta, "mode": "gakusan_fallback"}
+        library_faces, library_meta = resolve_candidate_pool(db)
+    except font_recognition.RecognitionError as exc:
+        raise ApiError(exc.status, exc.code, exc.message, **exc.extra) from exc
+    candidate_source = str(library_meta.get("candidate_source") or "library")
 
     try:
         pairs_raw = kana_pair_map(db)
@@ -769,6 +1196,7 @@ def recognize_font(
             top_k=payload.top_k,
             kana_pairs=pairs_canonical,
             library_fonts=(library_faces or None),
+            candidate_source=candidate_source,
             n_kana=payload.n_kana,
             n_kanji=payload.n_kanji,
         )

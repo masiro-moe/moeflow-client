@@ -20,9 +20,18 @@ Upstream chain
    https://huggingface.co/Liiesl/lama-manga-onnx-quant — Apache License 2.0 (model card)
    Quantization/FFC notes derive from https://huggingface.co/g-ronimo/lama (Apache-2.0).
 
-MoeFlow uses the unmodified fp16 ONNX weights from Liiesl/lama-manga-onnx-quant
-(the weights are downloaded separately by the user and are not bundled in this repository).
+This distribution includes the unmodified fp16 ONNX weights from Liiesl/lama-manga-onnx-quant.
 The host application does not modify the weights at runtime.
+
+R32 addition: lama-manga_fp16_dml.onnx
+--------------------------------------
+This file is a graph-transform derivative of lama-manga_fp16.onnx, created only to make the
+same weights runnable on the DirectML execution provider (FFC/FFT rank-5 MatMul nodes are
+flattened to rank-3 B and reshaped back; weights are byte-for-byte unchanged, no re-quantization).
+It is distributed under the same upstream license chain (Apache-2.0 along the ONNX/LaMa chain;
+AnimeMangaInpainting fine-tuned weights declared MIT) and carries the same distribution caveats
+as listed above. SHA-256 e7aea310ae76374941426b56a51abf18c930d1899be8e8ef3ea717575d008fe3;
+size 110,404,318 bytes.
 
 License texts are provided in:
 - LICENSE-APACHE-2.0.txt

@@ -56,7 +56,7 @@ npm test
 
 ## 4. 重建前端静态产物
 
-`src/moeflow_client/static/web/` 已包含 0.4.1 的 R31 构建。修改前端需要：
+`src/moeflow_client/static/web/` 已包含 0.4.2 的 R32 构建（同日重建）。修改前端需要：
 
 1. 在私有 monorepo `masiro-moe/moeflow` 的 `frontend-v2` 中构建 production 产物（Vite `build` 目录）；
 2. 在本仓库运行：
@@ -77,7 +77,8 @@ npm test
 ## 5. 模型与字体（开发/测试）
 
 - 下载模型：`.\scripts\download_models.ps1`（校验 SHA-256）；或参考 [models/README.md](models/README.md)。模型不提交。
-- 字体识别需要的 Gakusan 字体：用户自备，放在 `fonts/Gakusan`、`fonts/Gakusan Kana`，或用环境变量指定；不要提交商业字体。
+- 生成式修图的 DirectML 兼容模型（可选）：从已下载的 fp16 模型运行 `scripts/build_lama_dml.py` 生成（需 `onnx`；`--verify` 另需 onnxruntime），输出到 `models/lama-manga/lama-manga_fp16_dml.onnx`；不提交模型权重。
+- 字体识别默认使用系统/用户字体目录或客户端字体库，不需要 Gakusan。仅旧 Gakusan 双目录兼容路径需要用户自备字体并通过 `MOEFLOW_FONT_RECOGNITION_KANJI_DIR` / `MOEFLOW_FONT_RECOGNITION_KANA_DIR` 显式指定；不要提交商业字体。
 - 测试用真实素材由环境变量指定，不随仓库分发。
 
 ## 6. 便携打包（维护者内部）
@@ -93,7 +94,7 @@ npm test
 
 1. 更新 `src/moeflow_client/__init__.py` 的 `__version__` 与 `pyproject.toml` 的 `version`；
 2. 更新 `CHANGELOG.md` 与 `docs/RELEASE-vX.Y.Z.md`；
-3. 确认 `static/web` 来自对应前端构建（R31 之后已刷新；`moeflow-build.json` 记录时间与 index 哈希）；
+3. 确认 `static/web` 来自对应前端构建（R32 已刷新；`moeflow-build.json` 记录时间与 index 哈希）；
 4. 运行测试与敏感文件扫描：确认没有模型权重、用户数据、密钥、`.demo`、`.venv`、`node_modules`、`*.map`；
 5. 提交并打 annotated tag；推送 `main` 与 tag；在 GitHub 创建 Release（说明不含模型、模型下载与许可、校验方式）；
 6. 如提供二进制 overlay，单独上传并附 SHA-256；不要把模型权重放进任何资产。

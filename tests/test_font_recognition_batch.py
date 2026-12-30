@@ -29,6 +29,7 @@ from test_v1compat import (  # noqa: E402
 )
 
 from moeflow_client.api import font_recognition_batch as fb  # noqa: E402
+from moeflow_client.api import font_recognition as api_fr  # noqa: E402
 
 BOX = [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]
 IMAGE_SIZE = (200, 300)
@@ -137,7 +138,7 @@ def _combo_payload(text: str) -> list[dict]:
 
 @pytest.fixture()
 def mock_recognize(monkeypatch):
-    """用确定性的假识别器替换 `fonts.recognition.recognize_text`（不依赖 F: 字库 / 慢打分）。"""
+    """用确定性的假识别器替换 `fonts.recognition.recognize_text`（不依赖旧版 Gakusan 字库 / 慢打分）。"""
     calls: list[dict] = []
 
     def fake_recognize(text, image, **kwargs):
@@ -151,10 +152,22 @@ def mock_recognize(monkeypatch):
         return {"ok": True, "combos": _combo_payload(text)}
 
     monkeypatch.setattr(fb.font_recognition, "recognize_text", fake_recognize)
+    # round-32：health / 候选池解析也 mock 掉，避免批量单测去扫描真实系统字体目录
     monkeypatch.setattr(
-        fb.font_recognition,
-        "catalog_health",
-        lambda: {"ok": True, "message": "mock ok", "kanji_fonts": 2, "kana_fonts": 1},
+        api_fr,
+        "recognition_health",
+        lambda db: {
+            "ok": True,
+            "message": "mock ok",
+            "candidate_source": "gakusan",
+            "kanji_fonts": 2,
+            "kana_fonts": 1,
+        },
+    )
+    monkeypatch.setattr(
+        api_fr,
+        "resolve_candidate_pool",
+        lambda db: ([], {"mode": "gakusan", "candidate_source": "gakusan", "faces": 0}),
     )
     return calls
 
@@ -545,9 +558,13 @@ def test_batch_api_validation_errors(api, mock_recognize, monkeypatch):
     # 字体目录不可用 → 503（先建一个可用框的项目）
     pid2, _fid, _sids = _project_with_sources(api, ["A"])
     monkeypatch.setattr(
-        fb.font_recognition,
-        "catalog_health",
-        lambda: {"ok": False, "code": "FONT_RECOGNITION_FONTS_MISSING", "message": "缺字体目录"},
+        api_fr,
+        "recognition_health",
+        lambda db: {
+            "ok": False,
+            "code": "FONT_RECOGNITION_FONTS_MISSING",
+            "message": "缺字体目录",
+        },
     )
     res = api.post(
         "/automation/fonts/recognize-batch",
@@ -616,7 +633,7 @@ def test_batch_api_page_image_missing_records_error(app, api, mock_recognize):
     assert _rows(app, pid) == {}
 
 
-def test_batch_cancel_queued(app, api, monkeypatch):
+def test_batch_cancel_queued(app, api, mock_recognize, monkeypatch):
     """单工作线程：第一个 job 占住线程时，第二个 queued job 可直接取消（不执行）。"""
     gate = {"started": False, "release": False}
 
@@ -627,7 +644,6 @@ def test_batch_cancel_queued(app, api, monkeypatch):
         return {"ok": True, "combos": _combo_payload(text)}
 
     monkeypatch.setattr(fb.font_recognition, "recognize_text", slow_recognize)
-    monkeypatch.setattr(fb.font_recognition, "catalog_health", lambda: {"ok": True})
 
     pid, _fid, _sids = _project_with_sources(api, ["A", "A"])
     job1 = _submit(api, pid)
@@ -650,7 +666,7 @@ def test_batch_cancel_queued(app, api, monkeypatch):
     assert len(_rows(app, pid)) == 2
 
 
-def test_batch_cancel_running_takes_effect_between_sources(app, api, monkeypatch):
+def test_batch_cancel_running_takes_effect_between_sources(app, api, mock_recognize, monkeypatch):
     """running 取消：当前框结束后停（不再处理后续 source / 不再写库）。"""
     started = {"count": 0}
 
@@ -660,7 +676,6 @@ def test_batch_cancel_running_takes_effect_between_sources(app, api, monkeypatch
         return {"ok": True, "combos": _combo_payload(text)}
 
     monkeypatch.setattr(fb.font_recognition, "recognize_text", slow_recognize)
-    monkeypatch.setattr(fb.font_recognition, "catalog_health", lambda: {"ok": True})
 
     pid, _fid, sids = _project_with_sources(api, ["A", "A", "A", "A", "A"])
     created = _submit(api, pid)

@@ -63,6 +63,13 @@ _REQUEST_STRIP = _HOP_BY_HOP | {
     "x-moeflow-local",  # 本地令牌只对本地进程有意义，绝不发到线上
 }
 
+# 仅 `/storage/*` 额外剥掉的请求头。
+# WebView（origin = `http://127.0.0.1:<port>`）直连线上图片时，本地 Referer 会触发
+# 生产 Cloudflare 热链保护 → 403（HTML）；经本地反代取 `/storage/...` 时也必须去掉，
+# 否则上游仍看到 localhost Referer。顺带去掉 Origin（图片请求本来就不需要）。
+# `/api/*` **不剥**：保留其原有 Origin/Referer 语义（CSRF/审计等），避免影响写操作。
+_STORAGE_REQUEST_STRIP = frozenset({"referer", "origin"})
+
 # 响应里额外剥掉的头：`content-length` 由 Response 按实际字节重算，
 # `content-encoding` 与 identity 请求配套（若上游硬压缩，httpx 已解压，头必须摘掉）
 _RESPONSE_STRIP = _HOP_BY_HOP | {"content-length", "content-encoding"}
@@ -116,10 +123,18 @@ def build_upstream_url(server_url: str, api_prefix: str, raw_path: str, raw_quer
     return target
 
 
-def _request_headers(request: Request, token: str | None) -> dict[str, str]:
+def _request_headers(
+    request: Request,
+    token: str | None,
+    *,
+    strip_embedding_headers: bool = False,
+) -> dict[str, str]:
     headers: dict[str, str] = {}
     for name, value in request.headers.items():
-        if name.lower() in _REQUEST_STRIP:
+        lowered = name.lower()
+        if lowered in _REQUEST_STRIP:
+            continue
+        if strip_embedding_headers and lowered in _STORAGE_REQUEST_STRIP:
             continue
         headers[name] = value
     headers["accept-encoding"] = "identity"
@@ -181,13 +196,18 @@ async def forward_request(request: Request, *, local_path: str) -> Response:
     raw_path = _decode_raw_path(request)
     raw_query = request.scope.get("query_string", b"").decode("latin-1")
     url = build_upstream_url(server.url or "", server.api_prefix, raw_path, raw_query)
+    is_storage = raw_path == "/storage" or raw_path.startswith("/storage/")
     body = await request.body()
 
     try:
         upstream = await client.request(
             request.method,
             url,
-            headers=_request_headers(request, server.token),
+            headers=_request_headers(
+                request,
+                server.token,
+                strip_embedding_headers=is_storage,
+            ),
             content=body if body else None,
         )
     except (httpx.TimeoutException, httpx.TransportError) as exc:

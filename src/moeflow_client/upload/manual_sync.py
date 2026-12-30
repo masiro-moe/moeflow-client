@@ -288,6 +288,9 @@ class ManualSyncManager:
             if row is None:
                 return None
             row = dict(row)
+            if self._is_readonly_online_mirror(pid):
+                # 在线项目的本地只读镜像只供本地算力/字体使用；打开线上项目不能把它当成本地上传源。
+                return None
             converted_enabled = str(row["mode"] or "") == "local_only" and bool(row["origin_online_pid"]) and bool(row["sync_enabled"])
             if not converted_enabled and (str(row["mode"] or "") != "mirrored" or not row["sid"]):
                 return None
@@ -404,6 +407,8 @@ class ManualSyncManager:
             if row is None:
                 return None
             row = dict(row)
+            if self._is_readonly_online_mirror(pid):
+                return None
             if str(row["mode"] or "") != "mirrored" or not row["sid"]:
                 return None
             if self._online_finished(pid):
@@ -477,6 +482,10 @@ class ManualSyncManager:
             try:
                 if self._online_finished(pid):
                     continue  # task-76：线上已完结，跳过图片对账/上行
+                if self._is_readonly_online_mirror(pid):
+                    # R32：在线项目只读镜像（uploaded_local=0）绝不由 manual_sync 自动对账上传；
+                    # 否则仅打开一个线上项目就会把镜像图片重新 POST 到服务端并替换原图。
+                    continue
                 if not self._files_need_sync(pid):
                     continue
                 if self.enqueue_files(pid, reactivate_attention=False) is not None:
@@ -583,6 +592,41 @@ class ManualSyncManager:
         except Exception:  # noqa: BLE001 - 表/列不存在（旧库/测试）
             return False
         return bool(row is not None and (int(row["f"] or 0) == 1 or int(row["o"] or 0) == 1))
+
+    def _is_readonly_online_mirror(self, pid: str) -> bool:
+        """是否是「在线项目 → 本地只读镜像」项目（不应由 manual_sync 上行）。
+
+        R32 事故根因：打开线上项目时 ``online_bridge._ensure_project_row`` 会给镜像
+        ``project.sid`` 补上线上项目 id（供 pull_sync/binding 识别绑定）。镜像的
+        ``file.sid`` 按 task-294 固定为 NULL，manual_sync 的周期/启动对账会误以为
+        「本地有未上传的新页」，进而把只读镜像里的图片 POST 回线上并覆盖原图。
+
+        判定：mode=mirrored + 在 online_project_map 中 + 非本地上传项目
+        （uploaded_local != 1）且没有上传 journal（兼容 task-300 回填前的旧上传项目）。
+        """
+        try:
+            row = self.db.query_one("SELECT * FROM project WHERE pid = ?", (pid,))
+            if row is None:
+                return False
+            row = dict(row)
+            if str(row.get("mode") or "") != "mirrored":
+                return False
+            try:
+                if int(row.get("uploaded_local") or 0) == 1:
+                    return False
+            except (TypeError, ValueError):
+                pass
+            mapped = self.db.query_one(
+                "SELECT 1 AS x FROM online_project_map WHERE local_pid = ?", (pid,)
+            )
+            if mapped is None:
+                return False
+            # 旧上传项目在 uploaded_local 回填前也已在 map 中，但有成功的上传 journal → 不能当镜像跳过。
+            if self._load_journal(pid) is not None:
+                return False
+            return True
+        except Exception:  # noqa: BLE001 - 极旧库/映射表缺失按旧逻辑
+            return False
 
     def sync_status(self, pid: str) -> dict[str, Any]:
         finished = self._online_finished(pid)
@@ -897,6 +941,11 @@ class ManualSyncManager:
         if self._online_finished(pid):
             # task-76：线上项目已完结 → 丢弃待推项（不报错、不重试、不请求线上）
             logger.info("在线项目已完结，跳过上行 pid=%s kind=%s", pid, kind)
+            return "discarded"
+        if self._is_readonly_online_mirror(pid):
+            # R32：只读镜像可能因旧版本对账/宕机前入队残留 outbox 行；worker 实际推送前必须再挡一次，
+            # 避免升级前已排队的数据在打开线上项目后被 POST 覆盖服务端原图。
+            logger.info("在线项目为本地只读镜像，跳过本地上行 pid=%s kind=%s", pid, kind)
             return "discarded"
         if kind == "files":
             # 图片同步行可能在未登录时入队（保证状态不假“已同步”）：给出可读的不可重试错误

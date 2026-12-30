@@ -1,8 +1,15 @@
-"""嵌字模式「根据原文 + 框选画面识别字体」（task-255）—— Gakusan / Gakusan Kana。
+"""嵌字模式「根据原文 + 框选画面识别字体」（task-255）。
 
 输入：`Source.content`（原文，已有）+ `Source.vertices_json`（框选区域）对应的页面图裁剪。
 输出：按「假名 / 汉字」分流的候选字体（family + weight + score）；另附 `kana_in_body`
 （假名是否其实来自正文字体，如整句リュウミン）与 `kana_source` 建议。
+
+候选来源（task-265 + round-32 字体回退修复）：
+- 默认：API 层从「原文字体库 + 备选替换字体库」里能按字体目录定位到的 face 建候选；
+  没有可定位的库字体时，从**系统字体目录 + 当前用户字体目录**（用户显式设置原文字体目录时用该目录）
+  扫描并分类成假名专用 / 正文候选，不再要求旧版硬编码的 Gakusan 测试目录存在。
+- 兼容：显式设置 `MOEFLOW_FONT_RECOGNITION_KANJI_DIR` / `..._KANA_DIR` 时，仍可用本模块
+  `load_catalog()` 读取旧 Gakusan / Gakusan Kana 双目录（非默认）。
 
 算法（CPU、无网络；Pillow + numpy + fontTools，有 cv2 时用 cv2.matchTemplate）：
 1. 裁剪 → 灰度 → Otsu 二值化（墨迹 = 少数类，白字黑底也能处理）→ 估字号 em。
@@ -10,10 +17,11 @@
 3. **逐字滑动模板匹配**：对候选字体逐字渲染（64px → 按 em×{0.85,1.0,1.15} 缩放），
    在裁剪墨迹图上做 `TM_CCOEFF_NORMED` 滑动，每字取最大响应；候选分 = 各字最大值均值。
    不要求切字 / 对齐 / 阅读顺序 → 对 ruby、标点、多列、顺序错乱、额外墨迹都不敏感。
-4. 假名 → Gakusan Kana（17 faces / 5 family）；汉字 → Gakusan（42 faces / 7 family，
-   含常改 ProN；常改与通常版字形一致时按同一 canonical family 合并计分，`variants` 标出）。
+4. 候选池按「假名专用 / 正文」分组：库候选沿用字体库的 script_scope / taxonomy；系统字体回退用
+   `fonts/script_classify.py` 的 cmap 覆盖分类。常改 ProN 与通常版字形一致时按同一 canonical
+   family 合并计分，`variants` 标出。
 5. `kana_in_body`：拿原文里的假名，再对「汉字 top-2 正文字体家族」的字重打分；
-   若明显高于 Gakusan Kana 最佳 → `kana_source.recommended = "body"`（整句同一明朝等）。
+   若明显高于假名专用池最佳 → `kana_source.recommended = "body"`（整句同一明朝等）。
 6. 候选按 family 聚合：同家族取最高分字重；`weight` 归一成界面档位 L/R/M/B/H；
    `weight_raw` 保留原字重名（DB / B-KL / AN M / 34 …）。
 
@@ -37,7 +45,6 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import lru_cache
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -49,9 +56,11 @@ from PIL import Image, ImageDraw, ImageFont
 # ---------------------------------------------------------------------------
 ENV_KANJI_DIR = "MOEFLOW_FONT_RECOGNITION_KANJI_DIR"
 ENV_KANA_DIR = "MOEFLOW_FONT_RECOGNITION_KANA_DIR"
-_REPO_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_KANJI_DIR = str(_REPO_ROOT / "fonts" / "Gakusan")
-DEFAULT_KANA_DIR = str(_REPO_ROOT / "fonts" / "Gakusan Kana")
+#: round-32：**默认不再指向旧版硬编码的 Gakusan / Gakusan Kana 测试目录**。
+#: 旧 Gakusan 双目录只作为显式 opt-in 兼容路径（设置 ENV_KANJI_DIR / ENV_KANA_DIR）。
+#: 这两个常量保留给旧脚本/测试引用：默认空串；进程启动时若已设置环境变量则取其值。
+DEFAULT_KANJI_DIR = os.environ.get(ENV_KANJI_DIR, "")
+DEFAULT_KANA_DIR = os.environ.get(ENV_KANA_DIR, "")
 
 #: 每个字尝试的模板缩放（相对估算字号 em）。实测 3 档足够；全 1 档会在 ±15% 字号误差时掉分。
 SCALE_FACTORS: tuple[float, ...] = (0.85, 1.0, 1.15)
@@ -139,9 +148,14 @@ class RecognitionError(Exception):
 # 字体目录 / 目录清单
 # ---------------------------------------------------------------------------
 def font_dirs() -> tuple[str, str]:
-    """(kanji_dir, kana_dir)：默认 <repo>/fonts/ 下的用户自备字体目录；可用 env 覆盖（测试 / 换字库）。"""
-    kanji = os.environ.get(ENV_KANJI_DIR) or DEFAULT_KANJI_DIR
-    kana = os.environ.get(ENV_KANA_DIR) or DEFAULT_KANA_DIR
+    """(kanji_dir, kana_dir)：**仅**显式环境变量指定的 Gakusan 兼容目录；未设置 → ("", "")。
+
+    round-32：默认字体识别不再读取旧版硬编码的 Gakusan / Gakusan Kana 测试目录。
+    未显式设置这两个环境变量时，API 层会从系统/用户字体目录或用户设置的字体目录构造候选；
+    这里返回空串，避免默认流程检查/报错旧版 Gakusan 目录。
+    """
+    kanji = (os.environ.get(ENV_KANJI_DIR) or "").strip()
+    kana = (os.environ.get(ENV_KANA_DIR) or "").strip()
     return kanji, kana
 
 
@@ -221,7 +235,8 @@ class CatalogFont:
 
     path: str
     file: str
-    group: str  # "kanji"（Gakusan 正文）| "kana"（Gakusan Kana 假名）
+    #: "kanji"/"kana" = 旧 Gakusan 双目录；"library"（正文）/ "library_kana"（假名专用）= 库形态候选
+    group: str
     family: str  # 规范 family 显示名（日文；常改与通常版合并到同一 family）
     family_en: str
     family_key: str  # 规范 family 键（小写 slug；original_family_key 用它）
@@ -232,7 +247,8 @@ class CatalogFont:
     weight_raw: str  # 原字重名（DB / B-KL / AN M / 34 / Medium …）
     ps_name: str
     cmap_bits: bytes = field(repr=False, compare=False)
-    #: task-265：库候选来源（1 原文字体库 / 2 备选替换字体库；0 = 旧 Gakusan 硬编码目录候选）
+    #: task-265 / round-32：候选来源（1 原文字体库 / 2 备选替换字体库；
+    #: 0 = 外部字体目录回退候选：系统/用户字体目录或用户设置的原文字体目录）
     library_kind: int = 0
 
     def covers(self, ch: str) -> bool:
@@ -374,17 +390,32 @@ def _dir_stamp(directory: str) -> float | None:
 
 
 def load_catalog(kanji_dir: str | None = None, kana_dir: str | None = None) -> Catalog:
-    """扫描 / 取缓存字体目录；目录缺失 → `RecognitionError(503, FONT_RECOGNITION_FONTS_MISSING)`。"""
+    """扫描 / 取缓存旧 Gakusan 双目录（**仅显式 env / 显式参数**的兼容路径）。
+
+    - 未设置环境变量（且未显式传目录）→ `FONT_RECOGNITION_GAKUSAN_NOT_CONFIGURED`；
+      默认字体识别不经过这里，而是由 API 层从系统/用户字体目录或字体目录设置建候选；
+    - 显式目录缺失 → `FONT_RECOGNITION_FONTS_MISSING`，错误只指向用户显式指定的目录。
+    """
     d_kanji, d_kana = font_dirs()
     kanji_dir = kanji_dir if kanji_dir is not None else d_kanji
     kana_dir = kana_dir if kana_dir is not None else d_kana
+    if not kanji_dir and not kana_dir:
+        raise RecognitionError(
+            "FONT_RECOGNITION_GAKUSAN_NOT_CONFIGURED",
+            "未配置 Gakusan 兼容字体目录（仅在显式设置 "
+            f"{ENV_KANJI_DIR} / {ENV_KANA_DIR} 时使用）。"
+            "字体识别默认从系统字体目录（以及当前用户字体目录 / 字体目录设置）读取候选。",
+            503,
+            kanji_dir="",
+            kana_dir="",
+        )
     missing = [p for p in (kanji_dir, kana_dir) if not os.path.isdir(p)]
     if missing:
-        detail = "；".join(missing)
+        detail = "；".join(path or "（环境变量未设置）" for path in missing)
         raise RecognitionError(
             "FONT_RECOGNITION_FONTS_MISSING",
-            f"字体目录不存在：{detail}。请确认 Gakusan / Gakusan Kana 字体目录，"
-            f"或用环境变量 {ENV_KANJI_DIR} / {ENV_KANA_DIR} 指定。",
+            f"字体目录不存在：{detail}。请检查环境变量 {ENV_KANJI_DIR} / {ENV_KANA_DIR} "
+            "指定的 Gakusan 兼容字体目录；留空（不设置）时字体识别使用系统字体目录 / 字体目录设置。",
             503,
             missing=missing,
             kanji_dir=kanji_dir,
@@ -419,7 +450,12 @@ def load_catalog(kanji_dir: str | None = None, kana_dir: str | None = None) -> C
 
 
 def catalog_health() -> dict[str, Any]:
-    """字体目录状态（`GET /local/v1/fonts/recognize/health` 用；不抛异常）。"""
+    """旧 Gakusan 兼容目录状态（不抛异常）。
+
+    round-32：只检查**显式 env** 的目录；未设置时返回 ok=false +
+    `FONT_RECOGNITION_GAKUSAN_NOT_CONFIGURED`，不再去检查旧版 Gakusan 目录。API 的
+    `recognition_health()` 在默认模式下会用系统/用户字体目录（或用户设置的字体目录）覆盖此结果。
+    """
     kanji_dir, kana_dir = font_dirs()
     out: dict[str, Any] = {
         "ok": False,
@@ -434,6 +470,12 @@ def catalog_health() -> dict[str, Any]:
         "kana_families": 0,
         "message": "",
     }
+    if not kanji_dir and not kana_dir:
+        out["code"] = "FONT_RECOGNITION_GAKUSAN_NOT_CONFIGURED"
+        out["message"] = (
+            "未显式配置 Gakusan 兼容字体目录（可选）；字体识别默认从系统字体目录 / 字体目录设置读取候选。"
+        )
+        return out
     try:
         cat = load_catalog()
     except RecognitionError as exc:
@@ -1842,6 +1884,7 @@ def _catalog_info(
     *,
     library_mode: bool,
     cat: Catalog | None,
+    candidate_source: str | None = None,
     library_faces: tuple[CatalogFont, ...],
     kanji_pool: tuple[CatalogFont, ...],
     kana_pool: tuple[CatalogFont, ...],
@@ -1852,17 +1895,35 @@ def _catalog_info(
     whole_chars: list[str],
     sampling: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """`result["catalog"]`：候选池规模 / 模式（library = 库驱动；gakusan = 旧硬编码目录兜底）。"""
+    """`result["catalog"]`：候选池规模 / 模式。
+
+    - `mode` / `candidate_source`：
+      `library` = 字体库驱动（font_identity kind=1/2 + 可定位文件）；
+      `system` = 默认系统/用户字体目录回退（library 形态候选，library_kind=0）；
+      `directory` = 用户显式设置的原文字体目录回退（library 形态候选，library_kind=0）；
+      `gakusan` = 显式 env 的旧 Gakusan 双目录兼容路径。
+    """
     sampling_fields = {"sampling": dict(sampling or {"mode": "front"})}
     if library_mode:
         kind_fonts = {"1": 0, "2": 0}
         for face in library_faces:
             key = str(int(getattr(face, "library_kind", 0) or 0))
             kind_fonts[key] = kind_fonts.get(key, 0) + 1
+        if candidate_source is None:
+            candidate_source = (
+                "library"
+                if any(int(getattr(face, "library_kind", 0) or 0) in (1, 2) for face in library_faces)
+                else "directory"
+            )
+        mode = (
+            candidate_source
+            if candidate_source in ("system", "directory")
+            else "library"
+        )
         return {
             "engine": ENGINE,
-            "mode": "library",
-            "candidate_source": "library",
+            "mode": mode,
+            "candidate_source": candidate_source,
             "kanji_dir": "",
             "kana_dir": "",
             "kanji_fonts": len(kanji_pool),
@@ -1881,10 +1942,11 @@ def _catalog_info(
         }
     if cat is None:
         raise RecognitionError("FONT_RECOGNITION_FONTS_MISSING", "候选字体目录为空。", 503)
+    source = candidate_source or "gakusan"
     return {
         "engine": ENGINE,
-        "mode": "gakusan",
-        "candidate_source": "gakusan",
+        "mode": source,
+        "candidate_source": source,
         "kanji_dir": cat.kanji_dir,
         "kana_dir": cat.kana_dir,
         "kanji_fonts": len(kanji_pool),
@@ -1909,6 +1971,7 @@ def recognize_text(
     scale_factors: tuple[float, ...] | None = None,
     kana_pairs: dict[str, str] | None = None,
     library_fonts: tuple[CatalogFont, ...] | list[CatalogFont] | None = None,
+    candidate_source: str | None = None,
     score_workers: int | None = None,
     n_kana: int | None = None,
     n_kanji: int | None = None,
@@ -1917,6 +1980,10 @@ def recognize_text(
 
     `image` 是**框选区域的裁剪图**（不是整页）。`orientation` 仅影响回显（可传 None 自动：
     高 ≥ 宽 → vertical，与前端横竖排标签同口径）。不修改任何数据。
+
+    `candidate_source`：仅用于结果里 `catalog.mode` / `catalog.candidate_source` 的回显
+    （`library` / `system` / `directory` / `gakusan`）；不传时按候选 face 推断。
+    `library_fonts` 为空时仍走旧 Gakusan 兼容目录（仅显式 env）。
 
     task-279 取样：`n_kana`（默认 `FRONT_KANA_CHARS`=4）个**前 N 个不同假名** + `n_kanji`（默认 4）个
     **前 M 个不同汉字**（原文顺序、去重；标点/符号不算；字母数字单独兜底）。`max_chars` 为旧参数：
@@ -1988,7 +2055,8 @@ def recognize_text(
 
     if library_mode:
         # task-265：候选池 = 本地字体库（原文字体库 kind=1 + 备选替换字体库 kind=2）。
-        # Gakusan / Gakusan Kana 硬编码目录仅在库内没有任何可定位字体时兜底（library_mode=False 分支）。
+        # round-32：系统/用户字体目录回退也以 library 形态 face 传入；旧 Gakusan 双目录只在
+        # 显式 env 兼容路径（library_mode=False 且候选来自 load_catalog）下使用。
         cat = None
         kanji_pool = tuple(f for f in library_faces if f.group == "library")
         kana_pool = tuple(f for f in library_faces if f.group == "library_kana")
@@ -2254,11 +2322,45 @@ def recognize_text(
     elif library_mode and kana_chars and kanji_chars and not kana_source_cands:
         kana_source["recommended"] = "body"
         kana_source["note"] = (
-            "字体库里没有可用的假名专用字体候选（未录入 / 未找到字体文件 / 未覆盖假名字符）→ "
+            "候选池里没有可用的假名专用字体候选（未录入 / 未找到字体文件 / 未覆盖假名字符）→ "
             "假名也按正文字体处理；整句候选见 combos（假名+汉字统一打分）。"
         )
     elif kanji_chars and not kana_chars:
         kana_source["note"] = "原文没有假名 → 没有假名候选。"
+
+    # round-32：系统/字体目录回退没有 Gakusan 那种独立假名池，正文（body）字体同时负责假名。
+    # 纯假名框：若同池整句评分里正文 family 最高（且高于假名专用池候选），kana_source 应判 body，
+    # 否则会被误标成「假名候选来自假名字体」。只影响 system/directory 回退，库驱动/Gakusan 兼容路径不变。
+    if (
+        not kanji_chars_all
+        and kana_chars
+        and library_mode
+        and (
+            candidate_source in ("system", "directory")
+            or (
+                candidate_source is None
+                and all(int(getattr(face, "library_kind", 0) or 0) == 0 for face in library_faces)
+            )
+        )
+        and whole_all
+    ):
+        whole_best = whole_all[0]
+        kana_best = kana_all[0] if kana_all else None
+        kana_only_keys = {face.family_key for face in kana_pool}
+        kana_best_score = float(kana_best["score"]) if kana_best else 0.0
+        if whole_best["family_key"] not in kana_only_keys and (
+            kana_best is None
+            or float(whole_best["score"]) - kana_best_score > KANA_SOURCE_THRESHOLD
+        ):
+            kana_source["recommended"] = "body"
+            kana_source["body_pool_best"] = _short_candidate(whole_best)
+            kana_source["margin"] = round(
+                abs(float(whole_best["score"]) - kana_best_score), 4
+            )
+            kana_source["note"] = (
+                f"原文没有汉字：正文字体「{whole_best['family']}」在假名上得分最高 "
+                f"({float(whole_best['score']):.3f}) → 整句按该字体识别（同池同尺度）。"
+            )
 
     # ---- 汇总 / 提示 ----
     script = {
@@ -2456,6 +2558,7 @@ def recognize_text(
         "catalog": _catalog_info(
             library_mode=library_mode,
             cat=cat,
+            candidate_source=candidate_source,
             library_faces=library_faces,
             kanji_pool=kanji_pool,
             kana_pool=kana_pool,

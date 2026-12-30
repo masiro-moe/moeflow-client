@@ -274,6 +274,63 @@ def test_storage_proxy_keeps_percent_encoded_path(api: Asgi, upstream: Upstream)
     assert str(upstream.last.url) == f"{UPSTREAM}/storage/a%20b/c%2Fd.png"
 
 
+def test_storage_proxy_strips_local_referer_and_origin_but_keeps_auth(api: Asgi, upstream: Upstream):
+    """Cloudflare 热链保护：WebView 的本地 Referer/Origin 不能带到上游 /storage。
+
+    线上 `GET /storage/...` 带 `Referer: http://127.0.0.1:<port>/ui/` → 403（HTML）；
+    不带 Referer → 200 图片。本地反代必须只对 `/storage/*` 剥掉这两个头，同时保留
+    Authorization / 导入会话头 / Cookie，凭据注入规则不变。
+    """
+    upstream.handler = lambda request: httpx.Response(
+        200,
+        content=b"\x89PNG\r\n\x1a\nfake",
+        headers={"Content-Type": "image/png"},
+    )
+    res = api.get(
+        "/storage/files/p001.png?download=1",
+        headers={
+            "Referer": "http://127.0.0.1:54802/ui/",
+            "Origin": "http://127.0.0.1:54802",
+            "Authorization": "Bearer from-webview",
+            "X-MoeFlow-Import": "66f0abc",
+            "Cookie": "session=abc; theme=dark",
+            "X-MoeFlow-Local": "local-only-secret",
+        },
+    )
+    assert res.status_code == 200
+    req = upstream.last
+    assert "referer" not in req.headers, "本机 Referer 绝不能发到线上（会触发 403）"
+    assert "origin" not in req.headers, "本机 Origin 同样不转发"
+    assert req.headers["authorization"] == "Bearer from-webview", "WebView 的 Authorization 必须穿透"
+    assert req.headers["x-moeflow-import"] == "66f0abc", "导入会话头必须穿透"
+    assert req.headers["cookie"] == "session=abc; theme=dark"
+    assert "x-moeflow-local" not in req.headers, "本地令牌绝不外泄"
+    assert str(req.url) == f"{UPSTREAM}/storage/files/p001.png?download=1", "路径/查询串原样转发"
+
+
+def test_storage_proxy_strips_embedding_headers_with_injected_token(api: Asgi, upstream: Upstream):
+    """没带 Authorization 时仍由本地进程补 token；剥 Referer/Origin 不影响凭据注入。"""
+    api.get(
+        "/storage/files/p001.png",
+        headers={"Referer": "http://127.0.0.1:54802/ui/", "Origin": "http://127.0.0.1:54802"},
+    )
+    req = upstream.last
+    assert req.headers["authorization"] == "Bearer jwt-secret-token"
+    assert "referer" not in req.headers
+    assert "origin" not in req.headers
+
+
+def test_api_proxy_keeps_referer_and_origin(api: Asgi, upstream: Upstream):
+    """只有 `/storage/*` 剥 Referer/Origin；`/api/*` 保持原语义（避免影响写操作/CSRF/审计）。"""
+    api.get(
+        "/api/v1/projects",
+        headers={"Referer": "http://127.0.0.1:54802/ui/", "Origin": "http://127.0.0.1:54802"},
+    )
+    req = upstream.last
+    assert req.headers["referer"] == "http://127.0.0.1:54802/ui/"
+    assert req.headers["origin"] == "http://127.0.0.1:54802"
+
+
 # ---------------------------------------------------------------------------
 # 4. 上游故障 → 502 / 504（不是裸 500）
 # ---------------------------------------------------------------------------

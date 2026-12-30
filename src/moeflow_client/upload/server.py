@@ -1,4 +1,4 @@
-"""线上服务器 API 客户端（**同步**；上传编排在后台线程里串行跑）。
+"""线上服务器 API 客户端（**同步**；上传编排在后台线程里跑，逐页图片阶段最多 3 个线程共用同一连接池）。
 
 职责边界：只做"HTTP + 错误归一化 + 响应形状容错"，**不做**业务决策（重试/探测/回滚
 编排都在 `orchestrator.py`）。这样测试可以注入 `httpx.MockTransport`，全链路离线可跑。
@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import httpx
@@ -24,6 +25,74 @@ __all__ = ["ServerClient", "ServerError", "IMPORT_HEADER"]
 IMPORT_HEADER = "X-MoeFlow-Import"
 
 DEFAULT_TIMEOUT_S = 60.0
+
+#: 可选：显式代理 URL（如 `http://127.0.0.1:7890`）或跟随系统代理环境变量。
+#: 默认**仍不**自动跟随系统代理（保持既有"只打配置里的上游"行为；坏代理会阻断上传），
+#: 需要时显式开启。代理地址可能含凭据，任何日志/错误里都不要回显它。
+ENV_SERVER_PROXY = "MOEFLOW_SERVER_PROXY"
+ENV_SERVER_USE_ENV_PROXY = "MOEFLOW_SERVER_USE_ENV_PROXY"
+
+
+def _resolve_server_proxy(base_url: str) -> str | None:
+    """按环境变量解析出用于 `httpx.Client(proxy=...)` 的代理 URL；默认返回 None。
+
+    * `MOEFLOW_SERVER_PROXY`：显式代理（优先；http/https 代理）。
+    * `MOEFLOW_SERVER_USE_ENV_PROXY=1`：跟随 `HTTP(S)_PROXY` / `ALL_PROXY`，并遵守
+      `NO_PROXY`。这里自己读环境变量而不用 `trust_env=True`：httpx 0.29 在 `NO_PROXY`
+      含 `[::1]` 时会在构造阶段抛 `InvalidURL`（本机环境实测），手动解析可绕开。
+    * 其余情况（默认）直连，不读系统代理环境变量。
+    """
+    try:
+        parsed = httpx.URL(base_url)
+        host = (parsed.host or "").lower()
+        scheme = parsed.scheme.lower()
+    except Exception:  # noqa: BLE001
+        host, scheme = "", ""
+    local_hosts = {"localhost", "127.0.0.1", "::1"}
+    explicit = (os.environ.get(ENV_SERVER_PROXY) or "").strip()
+    if explicit:
+        # 本地回环永远直连；只接受 http/https 代理（避免把无效 URL 传进 httpx）
+        if host in local_hosts or not explicit.lower().startswith(("http://", "https://")):
+            return None
+        return explicit
+    flag = (os.environ.get(ENV_SERVER_USE_ENV_PROXY) or "").strip().lower()
+    if flag not in {"1", "true", "yes", "on"}:
+        return None
+    if not host or host in local_hosts:
+        return None
+
+    def _env(*names: str) -> str:
+        for name in names:
+            value = (os.environ.get(name) or "").strip()
+            if value:
+                return value
+        return ""
+
+    no_proxy = _env("NO_PROXY", "no_proxy")
+    for raw in no_proxy.replace(",", " ").split():
+        entry = raw.strip().lower()
+        if not entry:
+            continue
+        if entry == "*":
+            return None
+        entry = entry.split("://")[-1].split("/")[0]
+        if entry.startswith("["):
+            entry = entry[1:].split("]")[0]
+        elif entry.count(":") == 1:
+            entry = entry.split(":")[0]
+        if entry.startswith("*."):
+            entry = entry[2:]
+        entry = entry.lstrip(".").rstrip(".")
+        if entry and (host == entry or host.endswith("." + entry)):
+            return None
+
+    if scheme == "https":
+        candidate = _env("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy")
+    else:
+        candidate = _env("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+    if not candidate.lower().startswith(("http://", "https://")):
+        return None
+    return candidate
 
 
 class ServerError(RuntimeError):
@@ -94,13 +163,20 @@ class ServerClient:
             if base_url.startswith(scheme + "localhost:"):
                 transport_base_url = scheme + "127.0.0.1:" + base_url[len(scheme + "localhost:"):]
                 break
+        # 测试注入 transport（MockTransport）时**绝不**碰代理，否则 httpx 会绕开 mock。
+        proxy = _resolve_server_proxy(base_url) if transport is None else None
+        client_kwargs: dict[str, Any] = {
+            "base_url": transport_base_url,
+            "timeout": httpx.Timeout(server.timeout_s or DEFAULT_TIMEOUT_S),
+            "follow_redirects": False,
+            # 只打配置里的那一个上游，不跟随系统代理环境变量（除非显式开启，见上）
+            "trust_env": False,
+            "transport": transport,
+        }
+        if proxy:
+            client_kwargs["proxy"] = proxy
         self._client = httpx.Client(
-            base_url=transport_base_url,
-            timeout=httpx.Timeout(server.timeout_s or DEFAULT_TIMEOUT_S),
-            follow_redirects=False,
-            # 只打配置里的那一个上游，不跟随系统代理环境变量（见 api/proxy.py 同款理由）
-            trust_env=False,
-            transport=transport,
+            **client_kwargs,
         )
 
     # -- 生命周期 ----------------------------------------------------------
@@ -330,8 +406,41 @@ class ServerClient:
             what="原文列表",
         )
 
+    def list_file_source_skeleton(self, file_id: str) -> list[dict[str, Any]]:
+        """`GET /v1/files/<fid>/sources?include_empty_content=true`（**不带** target_id）。
+
+        返回某页**全部**原文骨架（含空内容原文，按 rank 升序）。导入重试/幂等重放时
+        用它列干净远端半成品，再逐条删除；旧服务端若只支持带 target_id 的列表接口，
+        调用方回退到 `list_file_sources`（会漏空内容原文，与旧行为一致）。
+        """
+        return _as_list(
+            self._request(
+                "GET",
+                f"/v1/files/{file_id}/sources",
+                params={"include_empty_content": "true"},
+            ),
+            what="原文骨架",
+        )
+
     def delete_source(self, source_id: str, *, session_id: str) -> None:
         self._request("DELETE", f"/v1/sources/{source_id}", import_session=session_id)
+
+    def create_sources_batch(
+        self, file_id: str, *, sources: list[dict[str, Any]], session_id: str
+    ) -> dict[str, Any]:
+        """`POST /v1/files/<fid>/sources:batch`：一次 1~500 条原文（含 `rank` / `vertices`）。
+
+        全成功或全回滚；响应 `{"created": N, "sources": [{"id", "rank"}...], "errors": []}`
+        与请求**同序**。**非幂等**：请求超时后重试可能重复建框，所以编排器在重试前
+        先用骨架清理该页（见 `orchestrator._stage_sources`）。
+        """
+        payload = self._request(
+            "POST",
+            f"/v1/files/{file_id}/sources:batch",
+            json={"sources": sources},
+            import_session=session_id,
+        )
+        return payload if isinstance(payload, dict) else {}
 
     # -- 阶段 7：译文 ------------------------------------------------------
     def create_translation(
@@ -341,6 +450,29 @@ class ServerClient:
             "POST",
             f"/v1/sources/{source_id}/translations",
             json={"content": content, "target_id": target_id},
+            import_session=session_id,
+        )
+        return payload if isinstance(payload, dict) else {}
+
+    def create_translations_batch(
+        self,
+        file_id: str,
+        *,
+        target_id: str,
+        translations: list[dict[str, Any]],
+        session_id: str,
+    ) -> dict[str, Any]:
+        """`POST /v1/files/<fid>/translations:batch`：一次 1~500 条译文（按自然键 upsert）。
+
+        `proofread_content` / `selected` **缺省 = 不修改**（传 `""` / `False` 才是清空）；
+        响应 `{"translations": [{"source_id", "id", "action"}...]}` 与请求同序，
+        `action` ∈ created / updated / deleted / skipped（空内容无既有译文 → skipped，`id=None`）。
+        幂等：超时后重试同一份数据不会重复建行。
+        """
+        payload = self._request(
+            "POST",
+            f"/v1/files/{file_id}/translations:batch",
+            json={"target_id": target_id, "translations": translations},
             import_session=session_id,
         )
         return payload if isinstance(payload, dict) else {}
@@ -516,8 +648,14 @@ class ServerClient:
         content: str | None = None,
         proofread_content: str | None = None,
         selected: bool | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
-        """`PUT /v1/translations/<tlid>`：改译文 / 校对内容 / 选定（部分更新）。"""
+        """`PUT /v1/translations/<tlid>`：改译文 / 校对内容 / 选定（部分更新）。
+
+        ``session_id`` 仅整包上传的兼容回退路径会传：带上 `X-MoeFlow-Import` 后，
+        服务端才会在写后重算该页 `guard_hash`（否则第二次写该页会 10305 冲突，
+        回滚也会被 DIRTY_PAGE 拦住）。封存后的手动修改不传，行为不变。
+        """
         body: dict[str, Any] = {}
         if content is not None:
             body["content"] = content
@@ -525,7 +663,12 @@ class ServerClient:
             body["proofread_content"] = proofread_content
         if selected is not None:
             body["selected"] = bool(selected)
-        payload = self._request("PUT", f"/v1/translations/{translation_id}", json=body)
+        payload = self._request(
+            "PUT",
+            f"/v1/translations/{translation_id}",
+            json=body,
+            import_session=session_id,
+        )
         return payload if isinstance(payload, dict) else {}
 
     def edit_project(

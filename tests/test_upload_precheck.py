@@ -331,14 +331,23 @@ def test_resume_precheck_uses_upload_policy_current_usage(api: Asgi, app, fake: 
     failed = wait_terminal(api, upid)
     assert failed["state"] == "failed" and failed["stage"] == "files"
     server_pid = failed["server"]["project_id"]
-    assert [f["name"] for f in fake.project_files(server_pid)] == ["p001.png"]
+    # 逐页并发上传：p002 失败时，在飞的 p001/p003 可能已完成；按服务端实际已有页数算。
+    uploaded = {f["name"] for f in fake.project_files(server_pid)}
+    assert "p001.png" in uploaded and "p002.png" not in uploaded
+    assert 1 <= len(uploaded) < 3
+    blob_by_name = {"p001.png": blobs[0], "p002.png": blobs[1], "p003.png": blobs[2]}
+    current_pages = len(uploaded)
+    adding_pages = 3 - current_pages
 
-    # 续传预检：current=1（服务端已有），adding=2（p002/p003；p001 已 done）
+    # 续传预检：current=服务端已有，adding=未 done 的页（p002 必定在内）
     body = precheck(api, pid, dest=failed["dest"])
-    assert body["pages_current"] == 1 and body["pages"] == 2 and body["pages_expected"] == 3
-    assert body["pages_done"] == 1
-    assert body["current_kb"] == kb_of(blobs[0])
-    assert body["adding_kb"] == kb_of(blobs[1]) + kb_of(blobs[2])
+    assert body["pages_current"] == current_pages and body["pages"] == adding_pages
+    assert body["pages_expected"] == 3
+    assert body["pages_done"] == current_pages
+    assert body["current_kb"] == sum(kb_of(blob_by_name[name]) for name in uploaded)
+    assert body["adding_kb"] == sum(
+        kb_of(blob_by_name[name]) for name in blob_by_name if name not in uploaded
+    )
     assert body["total_kb"] == sum(kb_of(b) for b in blobs)
     assert body["ok"] is True
     assert body["policy"]["source"] == "SITE_DEFAULT"
@@ -350,7 +359,12 @@ def test_resume_precheck_uses_upload_policy_current_usage(api: Asgi, app, fake: 
     assert blocked["ok"] is False
     [page_blocker] = blocked["blockers"]
     assert page_blocker["code"] == "PAGE_LIMIT"
-    assert (page_blocker["current"], page_blocker["adding"], page_blocker["expected"], page_blocker["limit"]) == (1, 2, 3, 2)
+    assert (
+        page_blocker["current"],
+        page_blocker["adding"],
+        page_blocker["expected"],
+        page_blocker["limit"],
+    ) == (current_pages, adding_pages, 3, 2)
 
     # 真重试：也被预检挡（不产生新的上传请求、不建第二个项目）
     attempts_before = list(fake.upload_attempts)

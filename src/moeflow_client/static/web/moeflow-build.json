@@ -1,7 +1,7 @@
 {
   "source": "frontend-v2/build",
-  "source_build_mtime_utc": "2026-12-29T16:49:00.874738+00:00",
-  "installed_at_utc": "2026-12-29T16:49:01.552321+00:00",
+  "source_build_mtime_utc": "2026-12-30T06:07:23.362758+00:00",
+  "installed_at_utc": "2026-12-30T06:07:23.860566+00:00",
   "web_prefix": "/ui",
   "files": 33,
   "with_maps": false,
@@ -9,17 +9,17 @@
     "/static/favicon.png?v=20261228",
     "/static/logo192.png?v=20261228",
     "/static/manifest.json?v=20261228",
-    "/assets/index-CwI4v4Sm.js",
+    "/assets/index-BYNOB1md.js",
     "/assets/base-5CEZG9fA.js",
     "/assets/antd-C-2ABfQW.js",
     "/assets/utils-FCKjzrYG.js",
-    "/assets/onlineApi-BMyajdep.js",
+    "/assets/onlineApi-BL7WwDVJ.js",
     "/assets/output-CrOy_rT5.js",
-    "/assets/index-DwiJeebX.js",
+    "/assets/index-DvazK4ES.js",
     "/assets/zip-reader-Djn8O4Ey.js",
-    "/assets/zip-fs-wasm-Bz7P-VMj.js",
+    "/assets/zip-fs-wasm-DYXF6SM3.js",
     "/assets/antd-h6Vbzdy0.css",
     "/assets/index-BeHe8cZy.css"
   ],
-  "index_sha256": "158b82c03be81ac64c877f66d427ad084a9529c2a6f5bbaf7b032ad822780e97"
+  "index_sha256": "99d213e75b9830724de7a1db3f312e55091df54a97840da5af813d98b245c96c"
 }

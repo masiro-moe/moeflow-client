@@ -1,4 +1,4 @@
-"""R26：生成式涂白层（LaMa-Manga fp16 ONNX，CPU；R31 起可按设置选择算力）。
+"""R26：生成式涂白层（LaMa-Manga fp16 ONNX；R31 起可按设置选择算力，R32 起可用 DirectML GPU）。
 
 流程：
 
@@ -10,7 +10,8 @@
    不自动生成；需 `confirm=true`，否则返回 `needs_confirm`；
 4. 目标掩膜按 **512×512 窗口** 分组（同一窗口内多目标合并成一张 union 掩膜，
    每个窗口只跑一次推理），使用 LaMa-Manga fp16 ONNX（input `[1,4,512,512]`，
-   masked RGB + mask；output `[1,3,512,512]` 0-1），CPUExecutionProvider；
+   masked RGB + mask；output `[1,3,512,512]` 0-1）；CPU 用原始模型，DirectML 用图变换
+   兼容模型 `lama-manga_fp16_dml.onnx`（权重/数值相同；见下）；
 5. 每个目标把掩膜像素的修复结果写成一张透明 RGBA PNG（裁到掩膜 bbox），
    保存到 `<data_dir>/cache/export_browser/whiten-generative/<pid>/<fid>/layers/`，
    清单 `manifest.json` 原子更新；同目标同模型重复生成覆盖（同 id/同文件）。
@@ -18,13 +19,17 @@
 模型解析：`MOEFLOW_LAMA_MODEL`（显式文件路径）优先；否则
 `<client root>/models/lama-manga/lama-manga_fp16.onnx`（打包后即
 `MoeFlow-*/models/lama-manga/lama-manga_fp16.onnx`），再回退
-`<data_dir>/models/lama-manga/lama-manga_fp16.onnx`。
+`<data_dir>/models/lama-manga/lama-manga_fp16.onnx`。DirectML 变体同理，文件名是
+`lama-manga_fp16_dml.onnx`（`MOEFLOW_LAMA_MODEL` 显式指定时 CPU/DML 共用该文件）。
 
-R31：算力设置（`data_dir/generative_settings.json`，见 `generative_settings.py`）管理
-设备（auto / cpu / dml）与 CPU 线程数；`auto` 默认，当前 ONNX Runtime 实测 DirectML 不能
-运行 LaMa-Manga → auto 解析为 CPU；显式 DML 或缓存会话在初始化/推理失败时自动回退 CPU，
-不阻断生成。会话缓存按（模型、设备链、线程数）区分，设置变更后下一次生成重建会话；
-生成任务仍由 `_GENERATION_LOCK` 全局串行（固定 1 路）。
+R31/R32：算力设置（`data_dir/generative_settings.json`，见 `generative_settings.py`）管理
+设备（auto / cpu / dml）与 CPU 线程数；`auto` 默认，DML provider + 兼容模型都在时优先
+DirectML，否则 CPU。R32 定位到 DirectML 的真实错误：FFC 反变换的 5 维 MatMul 触发
+`E_INVALIDARG`（R31 看到的 `UnicodeDecodeError` 只是 GBK 错误消息解码失败）。图变换兼容
+模型把 144 个 MatMul 的 batch 维展平后再还原（权重与 CPU 数值不变），使 DML 可用。
+显式 DML 或缓存会话在初始化/推理失败时自动回退 CPU（改用原始 CPU 模型），不阻断生成。
+会话缓存按（实际模型、设备链、线程数）区分，设置变更后下一次生成重建会话；生成任务仍由
+`_GENERATION_LOCK` 全局串行（固定 1 路）。
 """
 from __future__ import annotations
 
@@ -53,13 +58,16 @@ from .whiten_layers import (
 __all__ = [
     "MODEL_ID",
     "MODEL_FILENAME",
+    "MODEL_DML_FILENAME",
     "ENV_MODEL",
     "WINDOW_SIZE",
     "DEFAULT_DILATE",
     "MASK_ALGORITHM",
     "GenerativeError",
     "model_candidates",
+    "dml_model_candidates",
     "resolve_model_path",
+    "dml_model_available",
     "model_info",
     "image_size",
     "page_targets",
@@ -75,9 +83,13 @@ __all__ = [
 
 MODEL_ID = "lama-manga-fp16"
 MODEL_FILENAME = "lama-manga_fp16.onnx"
+MODEL_DML_FILENAME = gs.DML_COMPAT_MODEL_FILENAME
 ENV_MODEL = "MOEFLOW_LAMA_MODEL"
 #: 相对客户端根目录（repo: moeflow-client/；打包: MoeFlow-*/），见 `_client_root`。
 MODEL_RELATIVE_PARTS = ("models", "lama-manga", MODEL_FILENAME)
+MODEL_DML_RELATIVE_PARTS = ("models", "lama-manga", MODEL_DML_FILENAME)
+#: R32：兼容模型的图变换标识（写进 model_info / 报告，便于追溯）。
+DML_MODEL_TRANSFORM = "r32-ffc-rank5-matmul-flatten-v1"
 
 WINDOW_SIZE = 512
 DEFAULT_DILATE = 11
@@ -137,26 +149,51 @@ def _client_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def model_candidates(data_dir: str | Path | None = None) -> list[Path]:
-    """候选模型路径（按优先级）：env 显式设置时只用 env；否则客户端内置 → data_dir 回退。"""
+def model_candidates(
+    data_dir: str | Path | None = None,
+    *,
+    variant: str = "cpu",
+) -> list[Path]:
+    """候选模型路径（按优先级）：env 显式设置时只用 env；否则客户端内置 → data_dir 回退。
+
+    `variant="cpu"`（默认）→ 原始 fp16 模型；`variant="dml"` → R32 DirectML 兼容图变换版
+    `lama-manga_fp16_dml.onnx`（与原始模型同目录）。两种变体都优先使用 `MOEFLOW_LAMA_MODEL`。
+    """
     env = os.environ.get(ENV_MODEL, "").strip()
     if env:
         return [Path(env)]
-    out: list[Path] = [_client_root().joinpath(*MODEL_RELATIVE_PARTS)]
+    parts = MODEL_DML_RELATIVE_PARTS if variant == "dml" else MODEL_RELATIVE_PARTS
+    out: list[Path] = [_client_root().joinpath(*parts)]
     if data_dir:
-        out.append(Path(data_dir).joinpath(*MODEL_RELATIVE_PARTS))
+        out.append(Path(data_dir).joinpath(*parts))
     return out
 
 
-def resolve_model_path(data_dir: str | Path | None = None) -> Path:
-    candidates = model_candidates(data_dir)
+def dml_model_candidates(data_dir: str | Path | None = None) -> list[Path]:
+    """DirectML 兼容模型候选路径（`MOEFLOW_LAMA_MODEL` 优先，其次客户端内置 → data_dir）。"""
+    return model_candidates(data_dir, variant="dml")
+
+
+def dml_model_available(data_dir: str | Path | None = None) -> bool:
+    """DirectML 兼容模型是否存在（不加载模型/不建会话）。"""
+    return any(path.is_file() for path in dml_model_candidates(data_dir))
+
+
+def resolve_model_path(
+    data_dir: str | Path | None = None,
+    *,
+    variant: str = "cpu",
+) -> Path:
+    """解析实际模型文件；`variant="dml"` 只接受 DirectML 兼容模型（不回退原始模型）。"""
+    candidates = model_candidates(data_dir, variant=variant)
     for path in candidates:
         if path.is_file():
             return path
+    filename = MODEL_DML_FILENAME if variant == "dml" else MODEL_FILENAME
     raise GenerativeError(
         "LAMA_MODEL_MISSING",
         "生成式模型未找到：请设置环境变量 MOEFLOW_LAMA_MODEL，或把 "
-        f"{MODEL_FILENAME} 放到客户端 models/lama-manga/ 目录（已查找："
+        f"{filename} 放到客户端 models/lama-manga/ 目录（已查找："
         + "、".join(str(p) for p in candidates)
         + "）",
         status=422,
@@ -184,11 +221,15 @@ def model_info(data_dir: str | Path | None = None) -> dict[str, Any]:
     """模型/运行时可用性摘要（status/page 响应 `generative_model`）。"""
     candidates = model_candidates(data_dir)
     resolved = next((p for p in candidates if p.is_file()), None)
+    dml_candidates = dml_model_candidates(data_dir)
+    dml_resolved = next((p for p in dml_candidates if p.is_file()), None)
     runtime, runtime_version = _onnxruntime_info()
     info: dict[str, Any] = {
         "id": MODEL_ID,
         "file": MODEL_FILENAME,
+        "dml_file": MODEL_DML_FILENAME,
         "available": resolved is not None,
+        "dml_available": dml_resolved is not None,
         "runtime": "onnxruntime" if runtime else None,
         "runtime_available": runtime,
         "runtime_version": runtime_version,
@@ -196,6 +237,17 @@ def model_info(data_dir: str | Path | None = None) -> dict[str, Any]:
         "ready": bool(resolved is not None and runtime),
         "env": ENV_MODEL,
         "expected_paths": [str(p) for p in candidates],
+        "dml_expected_paths": [str(p) for p in dml_candidates],
+        "dml": {
+            "file": MODEL_DML_FILENAME,
+            "available": dml_resolved is not None,
+            "ready": bool(dml_resolved is not None and runtime),
+            "compatible": bool(gs.DML_LAMA_COMPATIBLE),
+            "transform": DML_MODEL_TRANSFORM,
+            "source": "graph-transform-derivative",
+            "reason": "" if dml_resolved is not None else gs.DML_MODEL_MISSING_REASON,
+            "expected_paths": [str(p) for p in dml_candidates],
+        },
     }
     if resolved is not None:
         try:
@@ -204,6 +256,19 @@ def model_info(data_dir: str | Path | None = None) -> dict[str, Any]:
         except OSError:  # pragma: no cover - stat race
             info["available"] = False
             info["ready"] = False
+    if dml_resolved is not None:
+        try:
+            info["dml"].update(
+                {
+                    "path": str(dml_resolved),
+                    "size": dml_resolved.stat().st_size,
+                    "sha256": _sha256_file(dml_resolved),
+                }
+            )
+        except OSError:  # pragma: no cover - stat race
+            info["dml_available"] = False
+            info["dml"]["available"] = False
+            info["dml"]["ready"] = False
     return info
 
 
@@ -239,7 +304,12 @@ def _plan_for(
     """当前设置 + 运行时 → 预期算力计划（不加载模型）。`settings` 缺省读 data_dir 设置文件。"""
     base: dict[str, Any] = dict(settings) if settings is not None else gs.load_settings(data_dir)
     providers = gs.available_providers()
-    dml = gs.dml_status(providers, runtime_failure=_DML_RUNTIME_FAILURE)
+    # R32：DML 可用还要求兼容模型存在（provider 存在但兼容模型缺失 → 自动 CPU，不触发失败）。
+    dml = gs.dml_status(
+        providers,
+        runtime_failure=_DML_RUNTIME_FAILURE,
+        model_available=dml_model_available(data_dir),
+    )
     return gs.resolve_plan(base, providers, dml=dml)
 
 
@@ -324,9 +394,10 @@ def _get_session(
 ) -> dict[str, Any]:
     """按生成式算力设置构建/复用 LaMa ONNX 会话（DML 失败自动回退 CPU）。
 
-    返回 `{"session": InferenceSession, "meta": {...}}`。缓存按（模型、请求设备、生效设备、
+    返回 `{"session": InferenceSession, "meta": {...}}`。缓存按（实际模型、请求设备、生效设备、
     providers 链、线程数）区分，只保留最近一个会话；`settings` 缺省读 `data_dir` 的设置文件。
-    DML 初始化失败（抛异常或 ORT 静默回退 CPU）时使用 CPU 会话并记录 fallback_reason；
+    DML 链使用兼容模型 `lama-manga_fp16_dml.onnx`（`MOEFLOW_LAMA_MODEL` 显式覆盖时除外）；
+    DML 初始化失败（抛异常或 ORT 静默回退 CPU）时使用 CPU 会话（原始模型）+ fallback_reason；
     若 DML 初始化成功但推理期失败，调用方应捕获后以 `force_cpu=True` 重建并重试。
     """
     try:
@@ -341,9 +412,23 @@ def _get_session(
     requested_device = plan["requested_device"]
     chain = [gs.CPU_PROVIDER] if force_cpu else list(plan.get("providers") or [gs.CPU_PROVIDER])
     threads = plan.get("threads")
-    model_key = str(model_path.resolve())
+    dml_chain = gs.DML_PROVIDER in chain
+    session_model_path = model_path
+    model_variant = "cpu"
+    dml_model_path: str | None = None
+    if dml_chain:
+        # R32：DML 必须使用图变换兼容模型；找不到时沿用调用方传入的模型（仅兼容旧调用/试验，
+        # 真实运行失败会走 CPU 回退）。
+        try:
+            session_model_path = resolve_model_path(data_dir, variant="dml")
+            model_variant = "dml"
+        except GenerativeError:
+            session_model_path = model_path
+            model_variant = "provided"
+        dml_model_path = str(session_model_path.resolve())
+    session_model_key = str(session_model_path.resolve())
     cache_key = (
-        f"{model_key}|req={requested_device}|eff={plan.get('effective_device')}|"
+        f"{session_model_key}|req={requested_device}|eff={plan.get('effective_device')}|"
         f"chain={','.join(chain)}|threads={'auto' if threads is None else int(threads)}"
     )
     with _SESSION_LOCK:
@@ -368,14 +453,16 @@ def _get_session(
             "session_providers": [],
             "fallback_reason": fallback_reason if fallback_reason is not None else plan.get("fallback_reason"),
             "loaded_at": utc_now_iso(),
-            "model_path": model_key,
+            "model_path": session_model_key,
+            "model_variant": model_variant,
+            "dml_model_path": dml_model_path,
             "settings_key": plan["settings_key"],
         }
         session = None
-        if gs.DML_PROVIDER in chain:
+        if dml_chain:
             dml_fallback: str | None = None
             try:
-                session = ort.InferenceSession(model_key, sess_options=options, providers=chain)
+                session = ort.InferenceSession(session_model_key, sess_options=options, providers=chain)
                 actual = _session_providers(session, [gs.CPU_PROVIDER])
                 if gs.DML_PROVIDER in actual:
                     meta["effective_device"] = "dml"
@@ -394,13 +481,21 @@ def _get_session(
                 meta["fallback_reason"] = meta["fallback_reason"] or dml_fallback
                 meta["effective_device"] = "cpu"
         if session is None:
+            # CPU 会话优先使用原始模型（model_path）；若它不存在则沿用当前模型（兼容仅带兼容模型
+            # 的环境）。R32 CPU 路径保持原始 fp16 模型，行为与 R31 一致。
+            cpu_model_path = model_path
+            if not Path(cpu_model_path).is_file() and session_model_path.is_file():
+                cpu_model_path = session_model_path
+            cpu_model_key = str(cpu_model_path.resolve())
             try:
-                session = ort.InferenceSession(model_key, sess_options=options, providers=[gs.CPU_PROVIDER])
+                session = ort.InferenceSession(cpu_model_key, sess_options=options, providers=[gs.CPU_PROVIDER])
             except Exception as exc:  # noqa: BLE001
                 raise GenerativeError("LAMA_MODEL_LOAD_FAILED", f"加载 LaMa 模型失败：{exc}") from exc
             meta["effective_device"] = "cpu"
             meta["session_providers"] = _session_providers(session, [gs.CPU_PROVIDER])
-        if meta["effective_device"] == "cpu" and gs.DML_PROVIDER in chain and meta["fallback_reason"] is None:
+            meta["model_path"] = cpu_model_key
+            meta["model_variant"] = "cpu"
+        if meta["effective_device"] == "cpu" and dml_chain and meta["fallback_reason"] is None:
             meta["fallback_reason"] = "DirectML 不可用，已回退 CPU"
         if _DML_RUNTIME_FAILURE:
             # DML 运行期/初始化失败后计划变为 CPU；让 settings_key 与后续 compute_summary 对齐。
@@ -1267,7 +1362,7 @@ def _generate_targets(
     if queued:
         model_path = resolve_model_path(data_dir)
         # R31：按生成式算力设置（data_dir/generative_settings.json）构建会话；
-        # auto 默认 CPU；显式 DML 不可用/失败时 _get_session 已回退 CPU。
+        # R32：auto 在 DML+兼容模型可用时优先 DirectML；不可用/失败时 _get_session 回退 CPU。
         bundle = _get_session(model_path, data_dir=data_dir)
         session = bundle["session"]
         padded_h = max(H, WINDOW_SIZE)
@@ -1334,6 +1429,15 @@ def _generate_targets(
             window_outputs[(x, y)] = out
             # 该窗口内没有任何需生成目标的掩膜时也无需推理
         inference_ms = int((time.time() - inf_started) * 1000)
+
+    # R32：记录实际用于推理的模型（DML 时是 lama-manga_fp16_dml.onnx；回退 CPU 时是原始模型）。
+    used_model_path: Path | None = model_path
+    used_model_variant = "cpu"
+    if queued:
+        actual_model = str(bundle["meta"].get("model_path") or "")
+        if actual_model:
+            used_model_path = Path(actual_model)
+        used_model_variant = str(bundle["meta"].get("model_variant") or "cpu")
 
     # 组装每个排队目标的透明层 + 落盘
     final_layers: dict[str, dict[str, Any]] = dict(existing_layers)
@@ -1416,10 +1520,16 @@ def _generate_targets(
         final_layers[item["id"]] = record
         generated_ids.append(item["id"])
 
-    model_public: dict[str, Any] = {"id": MODEL_ID, "file": MODEL_FILENAME}
-    if model_path is not None:
+    model_public: dict[str, Any] = {
+        "id": MODEL_ID,
+        "file": used_model_path.name if used_model_path is not None else MODEL_FILENAME,
+        "variant": used_model_variant,
+    }
+    if used_model_path is not None:
         try:
-            model_public.update({"size": model_path.stat().st_size, "sha256": _sha256_file(model_path)})
+            model_public.update(
+                {"size": used_model_path.stat().st_size, "sha256": _sha256_file(used_model_path)}
+            )
         except OSError:  # pragma: no cover
             pass
 

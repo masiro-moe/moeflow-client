@@ -1,5 +1,9 @@
 # MoeFlow Client v0.4.1（0.4.0 修正版 / R31）
 
+> **历史发布说明（v0.4.1）**：本文件保留 v0.4.1 当时的记录，部分表述已被 v0.4.2 更新：
+> DirectML 已在 v0.4.2 通过权重不变的兼容模型支持；字体识别默认使用系统/用户字体目录，不再要求 Gakusan 字体
+> （Gakusan 仅作显式环境变量兼容路径）。当前行为请以 [`RELEASE-v0.4.2.md`](RELEASE-v0.4.2.md) 与 README 为准。
+
 - **发布日期**：2026-12-30
 - **仓库**：<https://github.com/masiro-moe/moeflow-client>
 - **Tag**：`v0.4.1`

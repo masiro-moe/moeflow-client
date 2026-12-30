@@ -1,11 +1,6 @@
 LaMa-Manga fp16 ONNX (lama-manga_fp16.onnx)
 Local prototype/model for MoeFlow experimental generative inpainting.
 
-File: lama-manga_fp16.onnx
-Size: 108,818,588 bytes
-SHA-256: 043946afd8c66db5680a76266a4fd5269149a7a91f6d45357b63fb429e340e1e
-This repository does NOT bundle the weights; download the file from the source below.
-
 Source:
 - https://huggingface.co/Liiesl/lama-manga-onnx-quant (Apache-2.0)
   derived from https://huggingface.co/mayocream/lama-manga-onnx (Apache-2.0)
@@ -17,3 +12,19 @@ Source:
 License: Apache-2.0 along the ONNX/LaMa chain; AnimeMangaInpainting fine-tuned weights declared MIT.
 See THIRD_PARTY_NOTICES for license texts and attribution. This model is experimental;
 do not distribute without the accompanying licenses/notices and legal review.
+
+R32 DirectML compatibility variant (lama-manga_fp16_dml.onnx)
+-------------------------------------------------------------
+Derived from lama-manga_fp16.onnx by a graph-only transform; weights are unchanged and the
+same upstream license chain applies (Apache-2.0 + MIT fine-tuned weights).
+- Change: the 144 MatMul nodes in the FFC/FFT blocks whose B operand is rank 5 are rewritten
+  to flatten the leading batch dimensions into one batch dimension (rank-3 B), run MatMul,
+  then reshape the result back. This is mathematically equivalent and avoids a DirectML EP
+  limit (DML MatMul supports rank <= 4). No weights were modified or re-quantized.
+- Verification: on CPU the patched model produced bit-identical output to the original on a
+  fixed test input (max abs diff 0.0); on DirectML vs original CPU max abs diff ~7e-6 on
+  random input, and a real manga page layer differed by at most 1/255 RGB level with identical
+  alpha. 512x512 single-window DirectML inference ~0.42s vs ~1.5s CPU (GTX 1070).
+- File: lama-manga_fp16_dml.onnx, 110,404,318 bytes,
+  SHA-256 e7aea310ae76374941426b56a51abf18c930d1899be8e8ef3ea717575d008fe3.
+- Generator: _round32_work/build_lama_dml.py in the local workspace (not shipped).

@@ -1,6 +1,23 @@
 # Changelog
 
-本项目的显著变更记录。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)；发布说明与逐项许可见 `docs/RELEASE-v0.4.1.md` 与 `THIRD_PARTY_NOTICES.md`。
+本项目的显著变更记录。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)；发布说明与逐项许可见 `docs/RELEASE-v0.4.2.md`（历史版本 `docs/RELEASE-v0.4.1.md`）与 `THIRD_PARTY_NOTICES.md`。
+
+## [0.4.2] — 2026-12-30
+
+**0.4.1 的修正版本（R32；同日重建，版本号保持 0.4.2）**。
+
+### 新增/改进
+- 设置页「生成式修图」：DirectML GPU 支持（新增权重不变的图变换兼容模型 `lama-manga_fp16_dml.onnx`；`auto` 优先 GPU，失败自动回退 CPU）；删除顶部蓝色提示框与 DirectML 可用时的绿色提示框。
+- 上传与同步：原文/译文批量接口、图片 3 路有界并发、首次上传去除冗余清理；20 页基准 227s → 42s。
+- 登录身份：侧栏左下角与「上传与同步」账号卡显示线上用户名与真实头像。
+- 新增公开的 `scripts/build_lama_dml.py`（从 fp16 模型生成 DirectML 兼容模型；不随仓库分发权重）。
+
+### 修复
+- 回滚按钮仅在上传成功后 10 分钟内、本地无改动、线上无协作修改时可用；超时/有修改自动取消，4xx 业务码与 blockers 原样透传。
+- 字体识别默认从系统/用户字体目录读取候选，不再依赖 Gakusan 字体或硬编码测试目录；旧 Gakusan 双目录仅作显式环境变量兼容路径。
+- 在线项目图片、用户头像、团队头像加载失败（Cloudflare 本地 Referer 403）：`Referrer-Policy: no-referrer` + `/storage` 反代剥离 Referer/Origin + 前端同源 storage URL 归一。
+- 修复打开线上项目时 `manual_sync` 将只读镜像误当未上传本地项目、自动重传图片覆盖线上原图的问题（入队/对账/推送三层防护）。
+- 修复带校对/选定译文 PUT 漏导入头导致 409 与回滚阻断的旧缺陷。
 
 ## [0.4.1] — 2026-12-30
 
@@ -31,3 +48,4 @@
 - 应用版本升级到 0.4.0；其余本地工作区、OCR/框选、LLM、自动化、导出浏览、生成式重涂实验能力见 README。
 
 [0.4.1]: https://github.com/masiro-moe/moeflow-client/releases/tag/v0.4.1
+[0.4.2]: https://github.com/masiro-moe/moeflow-client/releases/tag/v0.4.2

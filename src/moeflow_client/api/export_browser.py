@@ -1649,8 +1649,8 @@ def whiten_state_delete(
 #
 # 持久化：`<data_dir>/generative_settings.json`；设置在下一次生成时生效（保存后清空 ONNX
 # 会话缓存，新会话按新设备/线程创建）。不改已生成的图层缓存 / 旧接口字段。
-# 当前 ONNX Runtime 实测 DirectML 不能运行 LaMa-Manga → auto=CPU、dml 选项不可用；
-# 旧设置/环境变量允许 DML 时，会话初始化或推理失败会自动回退 CPU（不阻断生成）。
+# R32：DirectML + 兼容模型（lama-manga_fp16_dml.onnx）可运行 LaMa-Manga；auto 优先 DML，
+# 兼容模型/provider 缺失时用 CPU；旧设置/环境变量允许 DML 时会话初始化或推理失败自动回退 CPU。
 # ---------------------------------------------------------------------------
 def _generative_settings_store(request: Request) -> gs.GenerativeSettingsStore:
     store = getattr(request.app.state, "generative_settings", None)
@@ -1730,6 +1730,7 @@ def generative_settings_put(
             store.get(),
             providers=gs.available_providers(),
             cpu_count_value=int(os.cpu_count() or 1),
+            dml_model_available=whiten_generative.dml_model_available(storage.root),
         )
     except gs.GenerativeSettingsError as exc:
         raise ApiError(422, exc.code, exc.message) from exc

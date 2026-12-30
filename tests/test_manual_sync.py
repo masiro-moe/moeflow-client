@@ -529,7 +529,8 @@ def test_needs_attention_row_does_not_block_later_pending_rows(api: Asgi, app, f
     assert server_source_by_content(fake, server_pid, "被拒的改动")["id"] == src1["id"]
 
 
-def test_rollback_discards_pending_manual_changes(api: Asgi, app, fake: FakeMoeFlowServer):
+def test_rollback_rejected_while_local_changes_pending(api: Asgi, app, fake: FakeMoeFlowServer):
+    """R32：上传后本地有改动/待同步 → 回滚隐藏且接口 409；outbox 不被丢弃。"""
     ctx = mirrored_project(api)
     pid = ctx["pid"]
     app.state.manual_sync.debounce_ms = 5000  # 故意让 worker 来不及发
@@ -540,37 +541,56 @@ def test_rollback_discards_pending_manual_changes(api: Asgi, app, fake: FakeMoeF
     rows = app.state.db.query_all("SELECT * FROM manual_sync_outbox WHERE pid = ?", (pid,))
     assert len(rows) == 1 and rows[0]["state"] == "pending"
 
-    # 回滚（dry_run → execute）
+    # 上传后本地已修改 → 不再提供回滚（按钮隐藏 + 接口 409）
     upid = api.get(f"{API}/upload/projects/{pid}/upload").json()["journal"]["upid"]
+    availability = api.get(f"{API}/upload/sessions/{upid}/rollback-availability").json()
+    assert availability["available"] is False
+    assert "LOCAL_SYNC_PENDING" in availability["reasons"], availability
     done = api.post(f"{API}/upload/sessions/{upid}:rollback", json={"dry_run": False})
-    assert done.status_code == 200, done.text
-    assert done.json()["already"] is False
+    assert done.status_code == 409, done.text
+    err = done.json()
+    assert err["code"] == "ROLLBACK_LOCAL_CHANGED"
+    assert "LOCAL_SYNC_PENDING" in err["reasons"], err
+    # outbox 未被丢弃、绑定仍在、服务端项目仍在、没有误发人工改动请求
     rows = app.state.db.query_all("SELECT * FROM manual_sync_outbox WHERE pid = ?", (pid,))
-    assert all(r["state"] == "discarded" for r in rows), rows
+    assert len(rows) == 1 and rows[0]["state"] == "pending", rows
     binding = api.get(f"{API}/upload/projects/{pid}/binding").json()
-    assert binding["bound"] is False and binding["mode"] == "local_only"
-    assert binding["sync"]["pending"] == 0 and binding["sync"]["state"] == "idle"
+    assert binding["bound"] is True and binding["mode"] == "mirrored"
+    assert binding["sync"]["pending"] == 1 and binding["sync"]["state"] == "syncing"
+    assert ctx["server_pid"] in fake.projects
     assert fake.manual_requests == []
 
 
-def test_reupload_supersedes_pending_manual_and_rebinds(api: Asgi, app, fake: FakeMoeFlowServer):
+def test_reupload_after_clean_rollback_supersedes_pending_and_rebinds(
+    api: Asgi, app, fake: FakeMoeFlowServer
+):
+    """无本地改动时可回滚；回滚后遗留的 pending 手动行由下一次整包重传 supersede（旧路径/竞态）。"""
     ctx = mirrored_project(api)
     pid = ctx["pid"]
     app.state.manual_sync.stop(timeout=1.0)  # 不让 worker 发
-    api.put(f"{API}/sources/{ctx['slid1']}", json={"content": "本地新内容"})
-    assert app.state.db.query_one("SELECT COUNT(*) AS c FROM manual_sync_outbox WHERE state='pending'")["c"] == 1
 
-    # 回滚后重新整包上传：绑定重建 + 旧 pending 手动行被 superseded（整包已带最新本地内容）
+    # 无本地改动 → 回滚正常；绑定解绑
     upid = api.get(f"{API}/upload/projects/{pid}/upload").json()["journal"]["upid"]
     assert api.post(f"{API}/upload/sessions/{upid}:rollback", json={"dry_run": False}).status_code == 200
+    # 模拟回滚后/重传前遗留的 pending 手动行（旧版本或竞态）
+    now = app.state.upload_manager._now()
+    with app.state.db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO manual_sync_outbox(pid, kind, ref, payload_json, state, attempts, "
+            "push_attempts, next_retry_at, created_at, updated_at) "
+            "VALUES (?, 'source', ?, '{}', 'pending', 0, 0, 0, ?, ?)",
+            (pid, ctx["slid1"], now, now),
+        )
+
+    # 回滚后重新整包上传：绑定重建 + 旧 pending 手动行被 superseded
     final2 = upload_project(api, pid)
     assert final2["server"]["project_id"] != ctx["server_pid"]
     states = {r["state"] for r in app.state.db.query_all("SELECT state FROM manual_sync_outbox WHERE pid = ?", (pid,))}
     assert states <= {"discarded", "done"}, states
     binding = api.get(f"{API}/upload/projects/{pid}/binding").json()
     assert binding["bound"] is True and binding["server_project_id"] == final2["server"]["project_id"]
-    # 整包带上去了最新本地内容
-    server_source_by_content(fake, final2["server"]["project_id"], "本地新内容")
+    # 整包带上去了本地内容
+    server_source_by_content(fake, final2["server"]["project_id"], BOX_1["content"])
 
 
 # ---------------------------------------------------------------------------

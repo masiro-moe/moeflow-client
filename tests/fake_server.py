@@ -41,6 +41,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
+import time
 from typing import Any
 
 import httpx
@@ -55,6 +57,8 @@ _PROJECT_ROLLBACK_RE = re.compile(r"^/v1/projects/(?P<pid>[^/]+)/import:rollback
 _SESSION_RE = re.compile(r"^/v1/import/sessions/(?P<sid>[^/]+)$")
 _SESSION_SEAL_RE = re.compile(r"^/v1/import/sessions/(?P<sid>[^/]+)/seal$")
 _FILE_SOURCES_RE = re.compile(r"^/v1/files/(?P<fid>[^/]+)/sources$")
+_FILE_SOURCES_BATCH_RE = re.compile(r"^/v1/files/(?P<fid>[^/]+)/sources:batch$")
+_FILE_TRANSLATIONS_BATCH_RE = re.compile(r"^/v1/files/(?P<fid>[^/]+)/translations:batch$")
 _FILE_RE = re.compile(r"^/v1/files/(?P<fid>[^/]+)$")
 _SOURCE_RE = re.compile(r"^/v1/sources/(?P<sid>[^/]+)$")
 _SOURCE_TRANSLATIONS_RE = re.compile(r"^/v1/sources/(?P<sid>[^/]+)/translations$")
@@ -158,13 +162,26 @@ class FakeMoeFlowServer:
         self.deleted_projects: list[str] = []
         self.deleted_files: list[str] = []
         self._failures: list[dict[str, Any]] = []
+        self._post_failures: list[dict[str, Any]] = []  # 已提交后丢响应（模拟超时）
         self._seq = 0
+        # -- 逐页上传并发观测（测试用；默认不延迟）----------------------------
+        self.upload_delay_s = 0.0
+        self._upload_lock = threading.Lock()
+        self._in_flight_uploads = 0
+        self.max_concurrent_uploads = 0
+        self._seq_lock = threading.Lock()
         # task-286：字体接口插件（不激活时行为与改造前完全一致）
         self._font_fake = None
         # task-291：手动修改即时上推的请求记录（方法/路径/JSON body）；只有整包上传进入
         # 「已建壳」之后（封存/回滚成功后）才开启记录——上传阶段自身的请求不记入。
         self.manual_requests: list[dict[str, Any]] = []
         self._record_manual = False
+        # R32：回滚准入 / dry-run 注入（默认保持旧行为）
+        self.rollback_denied: list[str] = []  # 会话 rollback.reasons（非空 → allowed=false）
+        self.rollback_blockers: list[dict[str, Any]] = []  # dry-run 409 10305 的 blockers
+        self.rollback_already: bool = False  # dry-run 200 {already: true}
+        self.rollback_window_hours: int = 24
+        self.rollback_expires_in: int = 24 * 3600
 
     def enable_fonts(self, mixin: Any) -> Any:
         """挂上 `font_fake_server.FontFakeMixin`（测试里启用字体接口 + 故障注入）。"""
@@ -180,16 +197,18 @@ class FakeMoeFlowServer:
         times: int = 1,
         status: int = 500,
         body: dict[str, Any] | None = None,
+        after_commit: bool = False,
     ) -> None:
-        self._failures.append(
-            {
-                "match": lambda request: request.method == method
-                and path_contains in request.url.path,
-                "times": times,
-                "status": status,
-                "body": body or {"code": 50000, "message": "假服务端注入的失败"},
-            }
-        )
+        failure = {
+            "match": lambda request: request.method == method
+            and path_contains in request.url.path,
+            "times": times,
+            "status": status,
+            "body": body or {"code": 50000, "message": "假服务端注入的失败"},
+        }
+        # after_commit=True：请求照常处理（服务端已落库），但把响应换成错误 →
+        # 模拟「请求已提交、响应丢了」的超时窗口（批量建原文非幂等的关键测试场景）。
+        (self._post_failures if after_commit else self._failures).append(failure)
 
     def fail_upload_of(self, name: str, *, times: int = 1, status: int = 500) -> None:
         needle = f'filename="{name}"'.encode()
@@ -210,6 +229,13 @@ class FakeMoeFlowServer:
             if failure["times"] > 0 and failure["match"](request):
                 failure["times"] -= 1
                 self._log_manual({"method": request.method, "path": request.url.path, "body": _safe_body(request), "injected_status": failure["status"]})
+                return httpx.Response(failure["status"], json=failure["body"])
+        return None
+
+    def _take_post_failure(self, request: httpx.Request) -> httpx.Response | None:
+        for failure in self._post_failures:
+            if failure["times"] > 0 and failure["match"](request):
+                failure["times"] -= 1
                 return httpx.Response(failure["status"], json=failure["body"])
         return None
 
@@ -237,7 +263,9 @@ class FakeMoeFlowServer:
             if request.headers.get("authorization") != f"Bearer {self.token}":
                 return httpx.Response(401, json={"code": 1, "message": "未登录"})
         try:
-            return self._route(request)
+            response = self._route(request)
+            post_failure = self._take_post_failure(request)
+            return post_failure if post_failure is not None else response
         except AssertionError:  # pragma: no cover - 让测试里"假服务端自己坏了"可见
             raise
         except Exception as exc:  # noqa: BLE001 - 假服务端内部错误 → 500，便于断言
@@ -284,6 +312,10 @@ class FakeMoeFlowServer:
             return self._rollback(request, match["pid"])
         if match := _PROJECT_RE.match(path):
             return self._project_detail(match["pid"], request)
+        if match := _FILE_SOURCES_BATCH_RE.match(path):
+            return self._batch_sources(request, match["fid"])
+        if match := _FILE_TRANSLATIONS_BATCH_RE.match(path):
+            return self._batch_translations(request, match["fid"])
         if match := _FILE_SOURCES_RE.match(path):
             return self._file_sources(request, match["fid"])
         if match := _FILE_RE.match(path):
@@ -304,15 +336,19 @@ class FakeMoeFlowServer:
 
     # -- 工具 --------------------------------------------------------------
     def _next_id(self, prefix: str) -> str:
-        self._seq += 1
-        return f"{prefix}-{self._seq:04d}"
+        # 逐页并发上传时多个线程会同时分配 id（真服务端由 DB 保证唯一）
+        with self._seq_lock:
+            self._seq += 1
+            return f"{prefix}-{self._seq:04d}"
 
     def _log_manual(self, entry: dict[str, Any]) -> None:
         if self._record_manual:
             self.manual_requests.append(entry)
 
-    def _error(self, status: int, code: int, message: str) -> httpx.Response:
-        return httpx.Response(status, json={"code": code, "message": message})
+    def _error(self, status: int, code: int, message: str, **extra: Any) -> httpx.Response:
+        body: dict[str, Any] = {"code": code, "message": message}
+        body.update(extra)
+        return httpx.Response(status, json=body)
 
     # -- 认证 / 上传策略（task-188）----------------------------------------
     def _login(self, request: httpx.Request) -> httpx.Response:
@@ -379,6 +415,10 @@ class FakeMoeFlowServer:
                 [t for t in self.translations.values() if t["source_id"] in self.sources]
             ),
         }
+        reasons = list(self.rollback_denied)
+        if session["state"] not in (STATE_OPEN, STATE_SEALED):
+            reasons.append(f"STATE_{session['state']}")
+        allowed = not reasons
         return {
             "id": session["id"],
             "upid": session["upid"],
@@ -386,7 +426,12 @@ class FakeMoeFlowServer:
             "project_id": project_id,
             "team_id": session["team_id"],
             "counts": counts,
-            "rollback": {"allowed": session["state"] in (STATE_OPEN, STATE_SEALED)},
+            "rollback": {
+                "allowed": allowed,
+                "reasons": reasons,
+                "window_hours": self.rollback_window_hours,
+                "expires_in": self.rollback_expires_in if allowed else 0,
+            },
         }
 
     # -- 会话 --------------------------------------------------------------
@@ -490,6 +535,18 @@ class FakeMoeFlowServer:
         return httpx.Response(200, json=project["targets"])
 
     def _upload_file(self, request: httpx.Request, project_id: str) -> httpx.Response:
+        with self._upload_lock:
+            self._in_flight_uploads += 1
+            self.max_concurrent_uploads = max(self.max_concurrent_uploads, self._in_flight_uploads)
+        try:
+            if self.upload_delay_s:
+                time.sleep(self.upload_delay_s)
+            return self._upload_file_inner(request, project_id)
+        finally:
+            with self._upload_lock:
+                self._in_flight_uploads -= 1
+
+    def _upload_file_inner(self, request: httpx.Request, project_id: str) -> httpx.Response:
         project = self.projects.get(project_id)
         if project is None:
             return self._error(400, 10201, "项目不存在")
@@ -605,12 +662,15 @@ class FakeMoeFlowServer:
         if file is None:
             return self._error(400, 10401, "文件不存在")
         if request.method == "GET":
-            if not request.url.params.get("target_id"):
+            target_id = request.url.params.get("target_id")
+            include_empty = str(request.url.params.get("include_empty_content") or "").lower() in ("true", "1")
+            if not target_id and not include_empty:
                 return self._error(400, 10300, "need `target`")
             data = [
                 dict(source)
                 for source in self.sources.values()
-                if source["file_id"] == file_id and source["content"].strip() != ""
+                if source["file_id"] == file_id
+                and (include_empty or source["content"].strip() != "")
             ]
             for source in data:
                 source.pop("file_id", None)
@@ -631,6 +691,239 @@ class FakeMoeFlowServer:
         }
         file["sources"].append(source_id)
         return httpx.Response(201, json={"id": source_id, "content": self.sources[source_id]["content"]})
+
+    @staticmethod
+    def _batch_validation_error(errors: list[dict[str, Any]], *, list_key: str, counters: tuple[str, ...] = ()) -> httpx.Response:
+        body: dict[str, Any] = {
+            "created": 0,
+            list_key: [],
+            "errors": errors,
+            "code": 2,
+            "error": "ValidateError",
+            "message": "批量校验失败，本批未写入任何数据",
+        }
+        for key in counters:
+            body[key] = 0
+        return httpx.Response(400, json=body)
+
+    def _batch_sources(self, request: httpx.Request, file_id: str) -> httpx.Response:
+        """`POST /v1/files/<fid>/sources:batch`：整批校验、全成功或全回滚、响应与请求同序。"""
+        file = self.files.get(file_id)
+        if file is None:
+            return self._error(400, 10401, "文件不存在")
+        body = json.loads(request.content or b"{}")
+        raw_items = body.get("sources")
+        if not isinstance(raw_items, list) or not raw_items:
+            return self._batch_validation_error(
+                [{"index": -1, "message": "sources 不能为空"}], list_key="sources"
+            )
+        if len(raw_items) > 500:
+            return self._batch_validation_error(
+                [{"index": -1, "message": "单次最多提交 500 条原文"}], list_key="sources"
+            )
+        errors: list[dict[str, Any]] = []
+        validated: list[dict[str, Any]] = []
+        seen_ranks: dict[int, int] = {}
+        for index, raw in enumerate(raw_items):
+            if not isinstance(raw, dict):
+                errors.append({"index": index, "message": "条目必须是对象"})
+                continue
+            rank = raw.get("rank")
+            if isinstance(rank, bool) or not isinstance(rank, int) or rank < 0:
+                errors.append({"index": index, "message": "rank: 必填且为非负整数"})
+                continue
+            if rank in seen_ranks:
+                errors.append(
+                    {"index": index, "message": f"同一批内 rank 不能重复（与第 {seen_ranks[rank] + 1} 条重复）"}
+                )
+                continue
+            seen_ranks[rank] = index
+            content = raw.get("content", "")
+            if not isinstance(content, str):
+                errors.append({"index": index, "message": "content: 必须是字符串"})
+                continue
+            x = raw.get("x", 0)
+            y = raw.get("y", 0)
+            position_type = raw.get("position_type", 1)
+            vertices = raw.get("vertices", [])
+            if not isinstance(x, (int, float)) or not (0 <= float(x) <= 1):
+                errors.append({"index": index, "message": "x: 必须在 0~1 之间"})
+                continue
+            if not isinstance(y, (int, float)) or not (0 <= float(y) <= 1):
+                errors.append({"index": index, "message": "y: 必须在 0~1 之间"})
+                continue
+            if position_type not in (1, 2):
+                errors.append({"index": index, "message": "position_type: 只能是 1 或 2"})
+                continue
+            if not isinstance(vertices, list) or len(vertices) not in (0, 8):
+                errors.append({"index": index, "message": "vertices: 外框必须为 8 个 0~1 之间的数字"})
+                continue
+            if any(not isinstance(v, (int, float)) or not (0 <= float(v) <= 1) for v in vertices):
+                errors.append({"index": index, "message": "vertices: 分量必须在 0~1 之间"})
+                continue
+            validated.append(
+                {
+                    "rank": rank,
+                    "content": content,
+                    "x": float(x),
+                    "y": float(y),
+                    "position_type": int(position_type),
+                    "vertices": [float(v) for v in vertices],
+                }
+            )
+        if errors:
+            return self._batch_validation_error(errors, list_key="sources")
+        # 全部校验通过后才写入（全成功；本 fake 不会在写入中途失败）
+        results: list[dict[str, Any]] = []
+        for item in validated:
+            source_id = self._next_id("src")
+            self.sources[source_id] = {
+                "id": source_id,
+                "file_id": file_id,
+                "rank": item["rank"],
+                "content": item["content"],
+                "x": item["x"],
+                "y": item["y"],
+                "position_type": item["position_type"],
+                "vertices": item["vertices"],
+                "machine": False,
+                "blank": False,
+            }
+            file["sources"].append(source_id)
+            results.append({"id": source_id, "rank": item["rank"]})
+        return httpx.Response(
+            200, json={"created": len(results), "sources": results, "errors": []}
+        )
+
+    def _batch_translations(self, request: httpx.Request, file_id: str) -> httpx.Response:
+        """`POST /v1/files/<fid>/translations:batch`：按 (source,target) upsert；缺省字段不改。"""
+        file = self.files.get(file_id)
+        if file is None:
+            return self._error(400, 10401, "文件不存在")
+        body = json.loads(request.content or b"{}")
+        project = self.projects.get(file["project_id"])
+        target_id = str(body.get("target_id") or "")
+        if project is None or target_id not in {t["id"] for t in project["targets"]}:
+            return self._error(400, 10500, "目标语言不存在")
+        raw_items = body.get("translations")
+        counters = ("updated", "deleted", "skipped")
+        if not isinstance(raw_items, list) or not raw_items:
+            return self._batch_validation_error(
+                [{"index": -1, "message": "translations 不能为空"}],
+                list_key="translations",
+                counters=counters,
+            )
+        if len(raw_items) > 500:
+            return self._batch_validation_error(
+                [{"index": -1, "message": "单次最多提交 500 条译文"}],
+                list_key="translations",
+                counters=counters,
+            )
+        errors: list[dict[str, Any]] = []
+        validated: list[dict[str, Any]] = []
+        seen_sources: dict[str, int] = {}
+        for index, raw in enumerate(raw_items):
+            if not isinstance(raw, dict):
+                errors.append({"index": index, "message": "条目必须是对象"})
+                continue
+            source_id = raw.get("source_id")
+            source = self.sources.get(str(source_id or ""))
+            if source is None or source["file_id"] != file_id:
+                errors.append({"index": index, "message": "原文不存在或不属于该文件"})
+                continue
+            if str(source_id) in seen_sources:
+                errors.append(
+                    {"index": index, "message": f"同一批内 source_id 不能重复（与第 {seen_sources[str(source_id)] + 1} 条重复）"}
+                )
+                continue
+            seen_sources[str(source_id)] = index
+            content = raw.get("content", "")
+            if not isinstance(content, str):
+                errors.append({"index": index, "message": "content: 必须是字符串"})
+                continue
+            proofread = raw.get("proofread_content")
+            if proofread is not None and not isinstance(proofread, str):
+                errors.append({"index": index, "message": "proofread_content: 必须是字符串"})
+                continue
+            selected = raw.get("selected")
+            if selected is not None and not isinstance(selected, bool):
+                errors.append({"index": index, "message": "selected: 必须是布尔值"})
+                continue
+            validated.append(
+                {
+                    "source_id": str(source_id),
+                    "content": content,
+                    "proofread_content": proofread,
+                    "selected": selected,
+                }
+            )
+        if errors:
+            return self._batch_validation_error(
+                errors, list_key="translations", counters=counters
+            )
+        counts = {"created": 0, "updated": 0, "deleted": 0, "skipped": 0}
+        results: list[dict[str, Any]] = []
+        for item in validated:
+            source_id = item["source_id"]
+            key = f"{source_id}::{target_id}"
+            existing = self.translations.get(key)
+            content = item["content"]
+            if content == "":
+                if existing is None:
+                    counts["skipped"] += 1
+                    results.append({"source_id": source_id, "id": None, "action": "skipped"})
+                    continue
+                if (existing.get("proofread_content") or "") == "":
+                    self.translations.pop(key, None)
+                    counts["deleted"] += 1
+                    results.append({"source_id": source_id, "id": None, "action": "deleted"})
+                    continue
+                # 已有校对内容：内容清空但译文保留（与后端 Translation.create 一致）
+                existing["content"] = ""
+                rec = existing
+                action = "updated"
+                counts["updated"] += 1
+            elif existing is not None:
+                existing["content"] = content
+                rec = existing
+                action = "updated"
+                counts["updated"] += 1
+            else:
+                rec = {
+                    "id": self._next_id("trans"),
+                    "source_id": source_id,
+                    "target_id": target_id,
+                    "content": content,
+                    "proofread_content": "",
+                    "selected": False,
+                }
+                self.translations[key] = rec
+                action = "created"
+                counts["created"] += 1
+            if item["proofread_content"] is not None:
+                rec["proofread_content"] = item["proofread_content"]
+            if item["selected"] is not None:
+                if item["selected"]:
+                    for other_key, other in self.translations.items():
+                        if (
+                            other_key != key
+                            and other.get("source_id") == source_id
+                            and other.get("target_id") == target_id
+                        ):
+                            other["selected"] = False
+                rec["selected"] = bool(item["selected"])
+            results.append({"source_id": source_id, "id": rec["id"], "action": action})
+        return httpx.Response(
+            200,
+            json={
+                "created": counts["created"],
+                "updated": counts["updated"],
+                "deleted": counts["deleted"],
+                "skipped": counts["skipped"],
+                "translations": results,
+                "errors": [],
+            },
+        )
 
     def _source(self, request: httpx.Request, source_id: str) -> httpx.Response:
         source = self.sources.get(source_id)
@@ -759,6 +1052,25 @@ class FakeMoeFlowServer:
         if session["state"] not in (STATE_OPEN, STATE_SEALED):
             return self._error(400, 10302, "该导入会话当前状态不允许撤销")
         body = json.loads(request.content or b"{}")
+        if body.get("dry_run", True) and self.rollback_blockers:
+            return self._error(
+                409,
+                10305,
+                "该项目不能撤销导入",
+                blockers=list(self.rollback_blockers),
+                hint="如需移除，请先把项目完结（导出 + 完结流程），或联系站点管理员",
+            )
+        if body.get("dry_run", True) and self.rollback_already:
+            return httpx.Response(
+                200,
+                json={
+                    "dry_run": True,
+                    "already": True,
+                    "blockers": [],
+                    "would_delete": {},
+                    "project_id": project_id,
+                },
+            )
         file_ids = set(project["file_order"])
         would_delete = {
             "project": 1,
@@ -810,7 +1122,13 @@ class FakeMoeFlowServer:
         project = self.projects.get(project_id)
         if project is None:
             return []
-        return [self.files[fid] for fid in project["file_order"] if fid in self.files]
+        files = [self.files[fid] for fid in project["file_order"] if fid in self.files]
+        # 真服务端按文件名自然序（sort_name）返回项目文件，而不是上传到达顺序；
+        # 逐页并发上传后若仍按到达顺序会与线上不一致（也会让测试随机波动）。
+        def natural_key(name: str) -> list[Any]:
+            return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", name)]
+
+        return sorted(files, key=lambda item: natural_key(str(item["name"])))
 
     def file_sources(self, file_id: str) -> list[dict[str, Any]]:
         file = self.files.get(file_id)

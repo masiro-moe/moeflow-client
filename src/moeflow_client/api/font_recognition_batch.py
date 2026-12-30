@@ -575,13 +575,17 @@ class FontBatchManager:
         db = self.db
         storage = self.storage
         pairs = _kana_pairs(db)
-        # task-265：候选池 = 原文字体库(kind=1)+备选替换字体库(kind=2)（按字体目录定位文件）；库空才回退旧目录。
+        # task-265 / round-32：候选池 = 原文字体库(kind=1)+备选替换字体库(kind=2)；
+        # 库内无可定位字体时回退：显式原文字体目录 → 显式 Gakusan env → 系统/用户字体目录。
+        candidate_source = "library"
         try:
-            from .font_recognition import library_font_catalog
+            from .font_recognition import resolve_candidate_pool
 
-            library_faces, _library_meta = library_font_catalog(db)
+            library_faces, library_meta = resolve_candidate_pool(db)
+            candidate_source = str(library_meta.get("candidate_source") or "library")
         except Exception:  # noqa: BLE001 - 索引失败按空处理（recognize_text 会回退旧目录）
             library_faces = []
+            library_meta = {"mode": "library", "candidate_source": "library"}
         # task-279：配对 key 对齐到 canonical family_key（常改 ProN → 通常版合并后的 key，如
         # g-otfjoshingopron → g-otfshingopro；否则 アンチック 之类的组合永远配不上）。
         try:
@@ -624,6 +628,7 @@ class FontBatchManager:
                         job, fid=fid, slid=slid, row=row, image=image, lang=plan.target_language,
                         pairs=pairs, top_k=plan.top_k, overwrite=plan.overwrite,
                         library_faces=library_faces,
+                        candidate_source=candidate_source,
                     )
                 except Exception as exc:  # noqa: BLE001 - 单框失败不拖垮整批
                     self._record_error(job, fid, slid, f"{type(exc).__name__}: {exc}")
@@ -651,6 +656,7 @@ class FontBatchManager:
         top_k: int,
         overwrite: bool,
         library_faces: list | None = None,
+        candidate_source: str | None = None,
     ) -> str:
         """单个框：原文/框 → recognize_text → combos[0] → 写原字体；返回统计 key。"""
         text = str(row["content"] or "")
@@ -673,6 +679,7 @@ class FontBatchManager:
                 top_k=top_k,
                 kana_pairs=pairs,
                 library_fonts=(library_faces or None),
+                candidate_source=candidate_source,
             )
         except font_recognition.RecognitionError as exc:
             skip_key = _ERROR_CODE_TO_SKIP.get(str(exc.code))
@@ -744,7 +751,7 @@ def create_font_batch(
             files=len(fids),
             sources=0,
         )
-    # task-265：库驱动 health（库里有字体文件即可批量识别，不要求 F: Gakusan 目录）
+    # task-265 / round-32：候选池 health（库驱动优先；默认回退系统/用户字体目录，或用户设置的字体目录）
     from .font_recognition import recognition_health
 
     health = recognition_health(db)
@@ -752,7 +759,10 @@ def create_font_batch(
         raise ApiError(
             503,
             str(health.get("code") or "FONT_RECOGNITION_FONTS_MISSING"),
-            str(health.get("message") or "字体识别字体目录不可用（缺少 Gakusan / Gakusan Kana 字体目录）"),
+            str(
+                health.get("message")
+                or "字体识别不可用：请检查系统字体目录，或在「字库管理 → 字体目录设置」中设置原文字体文件夹"
+            ),
         )
     top_k = int(payload.top_k or DEFAULT_TOP_K)
     plan = FontBatchPlan(

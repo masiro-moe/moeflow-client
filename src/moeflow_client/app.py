@@ -87,6 +87,20 @@ WEB_PREFIX = "/ui"
 ENV_DATA_DIR = "MOEFLOW_CLIENT_DATA_DIR"
 ENV_LOCAL_TOKEN = "MOEFLOW_LOCAL_TOKEN"
 
+#: 客户端页面 HTML 文档的响应头。
+#:
+#: **Referrer-Policy: no-referrer** 是线上图片加载的硬要求：WebView 的 origin 是
+#: `http://127.0.0.1:<port>`，在线项目的图片/头像等由线上接口返回**绝对 storage 地址**
+#: （线上存储域名由服务器配置决定，客户端源码不写死）。若文档把本地 origin 作为
+#: Referer 发出去，生产 Cloudflare 热链保护会直接返回 403（HTML），图片在 `<img>`
+#: 里表现为裂图。
+#: 只对客户端本地托管的 HTML 文档生效；网页版由线上 nginx 提供，不受影响。
+#: `/storage` 反代也会剥掉 Referer/Origin（见 `api/proxy.py`），两层独立兜底。
+HTML_DOCUMENT_HEADERS = {
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+}
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -519,7 +533,7 @@ def create_app(
         return FileResponse(
             INDEX_HTML,
             media_type="text/html; charset=utf-8",
-            headers={"Cache-Control": "no-store"},
+            headers=dict(HTML_DOCUMENT_HEADERS),
         )
 
     # -- frontend-v2（可选安装）：`/ui/…` 由本地 FastAPI 托管 --------------
@@ -573,6 +587,14 @@ def create_app(
         web_root_dir = WEB_DIR.resolve()
         candidate = (WEB_DIR / rest).resolve()
         if web_root_dir in candidate.parents and candidate.is_file():
+            # 客户端托管的 HTML 文档（index.html 等）同样禁用 Referer；JS/CSS/图片等
+            # 静态资源保持原样（不需要改它们的 Referrer-Policy）。
+            if candidate.suffix.lower() in {".html", ".htm"}:
+                return FileResponse(
+                    candidate,
+                    media_type="text/html; charset=utf-8",
+                    headers=dict(HTML_DOCUMENT_HEADERS),
+                )
             media_type = None  # 交给 FileResponse 按扩展名推断
             return FileResponse(candidate, media_type=media_type)
         # 带扩展名的资源（assets/…、static/…）缺失时必须 404：
@@ -587,7 +609,7 @@ def create_app(
         return FileResponse(
             WEB_INDEX,
             media_type="text/html; charset=utf-8",
-            headers={"Cache-Control": "no-store"},
+            headers=dict(HTML_DOCUMENT_HEADERS),
         )
 
     @app.get("/favicon.ico", include_in_schema=False)

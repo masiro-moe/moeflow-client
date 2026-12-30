@@ -55,6 +55,7 @@
   - [`lama-manga/LICENSE-APACHE-2.0.txt`](lama-manga/LICENSE-APACHE-2.0.txt)
   - [`lama-manga/LICENSE-MIT-AnimeMangaInpainting.txt`](lama-manga/LICENSE-MIT-AnimeMangaInpainting.txt)
 - 该模型为实验性能力：上游未完整披露训练数据来源；AnimeMangaInpainting 声明 MIT 但上游未提供单独 LICENSE 文件/版权行，本工程按上游声明整理版权行。**正式商业发行前请法务复核许可与训练数据风险，不要移除随附声明。**
+- **R32 可选 DirectML 兼容版**：`models/lama-manga/lama-manga_fp16_dml.onnx`（110,404,318 B；SHA-256 `e7aea310ae76374941426b56a51abf18c930d1899be8e8ef3ea717575d008fe3`）是由本项目 [`scripts/build_lama_dml.py`](../../scripts/build_lama_dml.py) 对同一 fp16 权重做的图变换衍生版（仅将 FFC 中 rank-5 B 的 MatMul 展平后再还原，权重未修改、未重新量化），适用与 fp16 相同的上游许可链；说明同步见 [`lama-manga/NOTICE.txt`](lama-manga/NOTICE.txt) 与 [`lama-manga/THIRD_PARTY_NOTICES.txt`](lama-manga/THIRD_PARTY_NOTICES.txt)。它不随本仓库分发，官方完整便携包已包含。
 
 ## 许可全文与免责声明
 - Apache License 2.0 全文：[`Apache-2.0.txt`](Apache-2.0.txt)（另见 <https://www.apache.org/licenses/LICENSE-2.0>）。该文件与 PaddleOCR 仓库根 LICENSE 逐字节一致（含 `Copyright (c) 2016 PaddlePaddle Authors. All Rights Reserved.` 版权行）；RT-DETR / PaddleDetection 项目同样采用 Apache-2.0。

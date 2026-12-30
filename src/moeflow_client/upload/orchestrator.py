@@ -6,10 +6,10 @@
                  同口径的预检；超限在建壳/传输之前硬阻断（task-188）
     1 session    POST /v1/import/sessions（upid 幂等）→ session_id + project_id
     2 targets    会话已按 target_languages 建好；这里只读回 target_id 做映射
-    3 files      POST /v1/projects/<pid>/files（一次一页，带 X-MoeFlow-Import）
+    3 files      POST /v1/projects/<pid>/files（一次一页，带 X-MoeFlow-Import；最多 3 页有界并发）
     4 chapters   POST /v1/projects/<pid>/chapters（首个文件锚点）
-    5 sources    POST /v1/files/<fid>/sources → PUT /v1/sources/<sid>（补 vertices）
-    7 translations POST /v1/sources/<sid>/translations（按目标语言）
+    5 sources    POST /v1/files/<fid>/sources:batch（一次 ≤500 条，rank + vertices 一步到位）
+    7 translations POST /v1/files/<fid>/translations:batch（按目标语言，一次 ≤500 条）
     9 seal       POST /v1/import/sessions/<sid>/seal
     10 finish    本地 project.mode = mirrored + dirty 清零
 
@@ -29,20 +29,24 @@
   并清掉 upid（服务端 upid 一次性，回滚后必须换新）。
 
 已知服务端缺口（如实记录，不伪造成"已支持"）：
-1. 设计稿 §7.5 #1/#2 的 `sources:batch-import` / `sources:batch-translations`
-   **未实现**，所以框与译文只能逐条 RTT；框必须"先 POST 建、再 PUT 补 vertices"
-   （`CreateImageSourceSchema` 不暴露 vertices，`EditImageSourceSchema` 才暴露）。
-2. `machine` / `box_source` / `confidence` 只在模型层，接口层未开 → 这三个字段
+1. `machine` / `box_source` / `confidence` 只在模型层，接口层未开 → 这三个字段
    **传不上去**（本地仍保留，等后端开接口）。
-3. 服务器没有"按页列出原文 id"的正规接口（`GET /v1/files/<fid>/sources` 必须带
-   `target_id`，且隐藏空内容原文），因此"某页半途失败"的 probe 用它能看到的
-   原文做清理；**空内容原文**在极窄的崩溃窗口里可能残留重复（详见 `_stage_sources`）。
+2. 批量创建原文**没有自然键/不是幂等**：请求超时（服务端已落库、响应丢了）后盲重试
+   会重复建框。因此只有"上次死在半路"（journal 项 `running`）或"复用了已有导入会话"
+   （`created=false`，如日志丢失后的重放）才先清空该页再重建；首次上传的 `pending`
+   页远端必为空，不做无谓的 list + delete（老版本每页都清）。
+3. 旧服务端若没有批量接口，回退到逐条 `POST sources` + `PUT vertices` /
+   `POST translations` + `PUT translations`；回退路径的 PUT 也带导入头（否则 guard_hash
+   不更新，第二次写同一页会 10305、回滚被 DIRTY_PAGE 拦住）。回退路径清理用的列表
+   接口看不到空内容原文，空内容残留的旧边界仍在（新服务端用骨架列表已覆盖）。
 """
 
 from __future__ import annotations
 
 import copy
 import logging
+import threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -407,6 +411,13 @@ def evaluate_precheck(
 FILE_TYPE_IMAGE = 2
 UPID_META_KEY = "upload_upid:{}"
 
+#: 批量接口单次条数上限（与 backend-v1 `BATCH_SOURCE_LIMIT` / `BATCH_TRANSLATION_LIMIT` 对齐）
+BATCH_SOURCE_LIMIT = 500
+BATCH_TRANSLATION_LIMIT = 500
+
+#: 逐页图片上传的有界并发上限（连接复用 + 失败后不再派发新页；journal 写入加锁）
+FILE_UPLOAD_CONCURRENCY = 3
+
 
 @dataclass
 class LocalFile:
@@ -512,6 +523,8 @@ class UploadOrchestrator:
         self.client = client
         self._save = save
         self._now = now_fn
+        #: 逐页图片并发上传时保护 journal 字典的修改/序列化（`_save` 本身另有文件锁）
+        self._journal_lock = threading.RLock()
         #: task-291：手动修改上推管理器（由 UploadManager 注入；None = 旧用法）
         self.manual_sync: Any = None
         #: task-298：本轮 fonts 计划用的目标项目集（journal.dest.project_set_id；本地 project_set_sid 为空时兜底）
@@ -876,26 +889,89 @@ class UploadOrchestrator:
         journal["stage"] = "files"
         server_project = str(journal["server"]["project_id"])
         session_id = str(journal["server"]["session_id"])
-        for local in snapshot.files:
-            item = journal["files"].setdefault(local.fid, {"name": local.name, "state": "pending"})
-            if item.get("state") == "done":
-                continue
+        pending = [
+            local
+            for local in snapshot.files
+            if str((journal["files"].get(local.fid) or {}).get("state") or "pending") != "done"
+        ]
+        if not pending:
+            return
+        workers = min(FILE_UPLOAD_CONCURRENCY, len(pending))
+        if workers <= 1:
+            for local in pending:
+                self._upload_one_file(journal, local, server_project, session_id)
+            return
+
+        # 有界窗口并发：最多 workers 页同时在飞；任何一页失败后不再派发新页，
+        # 但在飞的页让它跑完并如实落 journal（已成功的页重试时跳过，不重复上传）。
+        failure: list[BaseException] = []
+        stop = threading.Event()
+        iterator = iter(pending)
+        exhausted = False
+        in_flight: dict[Any, LocalFile] = {}
+        with ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="moeflow-upload-file"
+        ) as pool:
+
+            def _submit_next() -> None:
+                nonlocal exhausted
+                if stop.is_set() or exhausted:
+                    return
+                local = next(iterator, None)
+                if local is None:
+                    exhausted = True
+                    return
+                future = pool.submit(
+                    self._upload_one_file, journal, local, server_project, session_id
+                )
+                in_flight[future] = local
+
+            for _ in range(workers):
+                _submit_next()
+            while in_flight:
+                done, _ = wait(list(in_flight), return_when=FIRST_COMPLETED)
+                for future in done:
+                    in_flight.pop(future, None)
+                    exc = future.exception()
+                    if exc is not None and not failure:
+                        failure.append(exc)
+                        stop.set()
+                while len(in_flight) < workers and not stop.is_set() and not exhausted:
+                    _submit_next()
+        if failure:
+            raise failure[0]
+
+    def _upload_one_file(
+        self,
+        journal: dict[str, Any],
+        local: LocalFile,
+        server_project: str,
+        session_id: str,
+    ) -> None:
+        item = journal["files"].setdefault(local.fid, {"name": local.name, "state": "pending"})
+        if item.get("state") == "done":
+            return
+        with self._journal_lock:
             item["state"] = "running"
             item["error"] = None
             self._save(journal)
-            data = self.storage.read_image(local.sha256, local.ext)
-            response = self.client.upload_file(
-                server_project,
-                name=local.name,
-                content=data,
-                content_type=local.content_type,
-                session_id=session_id,
+        data = self.storage.read_image(local.sha256, local.ext)
+        response = self.client.upload_file(
+            server_project,
+            name=local.name,
+            content=data,
+            content_type=local.content_type,
+            session_id=session_id,
+        )
+        server_fid = response.get("id")
+        if not server_fid:
+            raise ServerError(200, "UNEXPECTED_SHAPE", f"上传 {local.name} 后没有拿到文件 id: {response}")
+        with self.db.transaction() as conn:
+            conn.execute(
+                "UPDATE file SET sid = ?, updated_at = ? WHERE fid = ?",
+                (server_fid, self._now(), local.fid),
             )
-            server_fid = response.get("id")
-            if not server_fid:
-                raise ServerError(200, "UNEXPECTED_SHAPE", f"上传 {local.name} 后没有拿到文件 id: {response}")
-            with self.db.transaction() as conn:
-                conn.execute("UPDATE file SET sid = ?, updated_at = ? WHERE fid = ?", (server_fid, self._now(), local.fid))
+        with self._journal_lock:
             item["state"] = "done"
             item["server_fid"] = str(server_fid)
             item["overwrite"] = bool(response.get("upload_overwrite"))
@@ -1034,13 +1110,19 @@ class UploadOrchestrator:
         self._save(journal)
 
     # ------------------------------------------------------------------
-    # 5. sources（原文 + 框：POST 建 → PUT 补 vertices）
+    # 5. sources（原文 + 框：批量一步到位；重试才清理远端半成品）
     # ------------------------------------------------------------------
     def _stage_sources(self, journal: dict[str, Any], snapshot: LocalSnapshot) -> None:
         journal["stage"] = "sources"
         server_project = str(journal["server"]["project_id"])
         session_id = str(journal["server"]["session_id"])
-        probe_target_id = self._probe_target_id(journal, server_project)
+        # 目标语言映射只读一次并缓存进 journal：manual_sync / 字体阶段 / 旧服务端清理都用它。
+        # （旧实现是每次 sources 阶段用 _probe_target_id 顺带取一次，效果相同。）
+        self._target_ids(journal, server_project)
+        # 复用已有导入会话（created=false，例如日志丢失后的重放）或旧日志没有 created
+        # 字段时，远端可能有本页上次写下的原文；只有这种"可能已有"的情况才清理。
+        # 首次新建会话（created=true）的 pending 页远端必为空 → 不做 list + delete。
+        replay_risk = not bool(journal["server"].get("created"))
         for local in snapshot.files:
             boxes = snapshot.boxes.get(local.fid) or []
             item = journal["sources"].setdefault(local.fid, {"state": "pending", "count": len(boxes)})
@@ -1053,62 +1135,128 @@ class UploadOrchestrator:
             server_fid = journal["files"].get(local.fid, {}).get("server_fid")
             if not server_fid:  # pragma: no cover - files 阶段保证
                 raise RuntimeError(f"页 {local.name} 没有服务端 id，无法上传框")
+            needs_cleanup = item.get("state") == "running" or replay_risk
             item["state"] = "running"
             item["error"] = None
             self._save(journal)
 
-            # probe：上次可能已经写了一半（`running` 是唯一"不知道成没成"的状态）。
-            # 服务器没有"按 rank upsert"的批量接口，这里只能"先清后建"。
-            # ⚠ P1 只做"形态 1：新建上传"（服务端项目一定是本次会话建的壳），所以清空
-            #   只可能清到本次导入自己的半成品；绑定已有项目（形态 2）不允许走这条路径。
-            # 已知边界：空内容原文被服务器隐藏（to_translator show_blank=False），
-            # 清不掉的极窄窗口见模块 docstring 缺口 3。
-            self._clear_remote_sources(server_fid, probe_target_id, session_id)
+            # 批量接口非幂等：上次死在半路（状态 running）时，服务端可能已经写入了
+            # 整批或半批原文 → 先清掉该页全部原文（含空内容；骨架列表）再重建。
+            # 首次上传 / 续传里尚未开始过的页（pending 且非重放）不做无谓清理。
+            if needs_cleanup:
+                self._clear_remote_sources(journal, str(server_fid), server_project, session_id)
 
-            for box in boxes:
-                created = self.client.create_source(
-                    str(server_fid),
-                    content=box.content,
-                    x=box.x,
-                    y=box.y,
-                    position_type=box.position_type,
-                    session_id=session_id,
-                )
-                server_sid = created.get("id")
-                if not server_sid:
-                    raise ServerError(200, "UNEXPECTED_SHAPE", f"创建原文后没有 id: {created}")
-                if box.vertices:
-                    # 框（归一化 8 浮点）只能 PUT —— CreateImageSourceSchema 不暴露 vertices
-                    self.client.update_source_vertices(
-                        str(server_sid), vertices=box.vertices, session_id=session_id
-                    )
-                with self.db.transaction() as conn:
-                    conn.execute(
-                        "UPDATE source SET sid = ?, updated_at = ? WHERE slid = ?",
-                        (str(server_sid), self._now(), box.slid),
-                    )
+            try:
+                self._create_sources_batch(str(server_fid), boxes, session_id)
+            except ServerError as exc:
+                if exc.status_code in (404, 405):
+                    # 旧服务端没有批量接口 → 回退逐条（语义与改造前一致）
+                    self._create_sources_legacy(str(server_fid), boxes, session_id)
+                else:
+                    raise
             item.update({"state": "done", "count": len(boxes)})
             self._recompute_progress(journal)
             self._save(journal)
 
-    def _clear_remote_sources(self, server_fid: str, target_id: str | None, session_id: str) -> None:
-        if not target_id:  # 没有目标语言就无法列出原文；不冒险清理
-            return
-        for remote in self.client.list_file_sources(server_fid, target_id=target_id):
+    def _create_sources_batch(self, server_fid: str, boxes: list[LocalBox], session_id: str) -> None:
+        """`sources:batch` 分块建原文（≤500/批），按响应同序回填本地 `source.sid`。"""
+        for chunk in self._chunks(list(boxes), BATCH_SOURCE_LIMIT):
+            payload: list[dict[str, Any]] = []
+            for box in chunk:
+                entry: dict[str, Any] = {
+                    "rank": int(box.rank),
+                    "content": box.content,
+                    "x": float(box.x),
+                    "y": float(box.y),
+                    "position_type": int(box.position_type),
+                }
+                if box.vertices:
+                    entry["vertices"] = [float(v) for v in box.vertices]
+                payload.append(entry)
+            response = self.client.create_sources_batch(
+                server_fid, sources=payload, session_id=session_id
+            )
+            returned = response.get("sources")
+            if not isinstance(returned, list) or len(returned) != len(chunk):
+                got = len(returned) if isinstance(returned, list) else type(returned).__name__
+                raise ServerError(
+                    200,
+                    "UNEXPECTED_SHAPE",
+                    f"批量创建原文返回条数不符: 期望 {len(chunk)}，得到 {got}",
+                )
+            now = self._now()
+            with self.db.transaction() as conn:
+                for box, created in zip(chunk, returned):
+                    server_sid = created.get("id") if isinstance(created, dict) else None
+                    if not server_sid:
+                        raise ServerError(200, "UNEXPECTED_SHAPE", "批量创建原文返回缺少 id")
+                    conn.execute(
+                        "UPDATE source SET sid = ?, updated_at = ? WHERE slid = ?",
+                        (str(server_sid), now, box.slid),
+                    )
+
+    def _create_sources_legacy(self, server_fid: str, boxes: list[LocalBox], session_id: str) -> None:
+        """旧服务端回退：逐条 POST 建原文 + PUT 补 vertices（与改造前一致）。"""
+        for box in boxes:
+            created = self.client.create_source(
+                server_fid,
+                content=box.content,
+                x=box.x,
+                y=box.y,
+                position_type=box.position_type,
+                session_id=session_id,
+            )
+            server_sid = created.get("id")
+            if not server_sid:
+                raise ServerError(200, "UNEXPECTED_SHAPE", f"创建原文后没有 id: {created}")
+            if box.vertices:
+                # 框（归一化 8 浮点）在单条接口只能 PUT —— CreateImageSourceSchema 不暴露 vertices
+                self.client.update_source_vertices(
+                    str(server_sid), vertices=box.vertices, session_id=session_id
+                )
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE source SET sid = ?, updated_at = ? WHERE slid = ?",
+                    (str(server_sid), self._now(), box.slid),
+                )
+
+    def _clear_remote_sources(
+        self, journal: dict[str, Any], server_fid: str, server_project: str, session_id: str
+    ) -> None:
+        """清空某页远端全部原文（重试/重放前用）。
+
+        优先用不带 target_id 的骨架接口（`include_empty_content=true`）→ 连空内容原文
+        一起列出来删掉；旧服务端不认这个形状时回退到带 target_id 的旧列表接口。
+        """
+        try:
+            remotes = self.client.list_file_source_skeleton(server_fid)
+        except ServerError as exc:
+            if exc.status_code not in (400, 404, 405, 422):
+                raise
+            target_id = self._probe_target_id(journal, server_project)
+            if not target_id:  # 旧服务端没有目标语言就无法列出原文；不冒险清理
+                return
+            remotes = self.client.list_file_sources(server_fid, target_id=target_id)
+        for remote in remotes:
             remote_id = remote.get("id")
             if remote_id:
                 self.client.delete_source(str(remote_id), session_id=session_id)
 
     # ------------------------------------------------------------------
-    # 7. translations（按目标语言；POST 幂等 upsert 我的译文）
+    # 7. translations（按目标语言；批量 upsert + 校对/选定一步写入）
     # ------------------------------------------------------------------
     def _stage_translations(self, journal: dict[str, Any], snapshot: LocalSnapshot) -> None:
         """译文阶段（task-298 补齐校对/选定）：
-        * POST /v1/sources/<sid>/translations {content, target_id}（建或改我的译文；空内容 = 删我的译文）；
-        * 若本地还有 proofread_content / selected → 再 PUT /v1/translations/<server id> 写入（服务端 POST 只写 content，
-          会清空 proofread/selected）；PUT 在 POST 之后，所以两者都在服务端落库。
-        * **只 POST content 不能丢 proofread/selected**：PUT 体为 {proofread_content?: str, selected?: bool}。
-        * 服务端返回的 translation id 回填本地 translation.sid（供之后 manual_sync / 字体选择用）。
+
+        * 主路径：`POST /v1/files/<fid>/translations:batch`（按目标语言分组，≤500 条/批）。
+          每条带 `source_id` + `content`；本地有校对/选定才带 `proofread_content` /
+          `selected`（服务端缺省 = 不修改，与旧 PUT 只改传入字段一致）。
+          一次请求同时写 content + 校对 + 选定，且带 `X-MoeFlow-Import` → 服务端
+          写后重算 guard_hash（旧路径的 PUT 没带导入头，写第二页/回滚会被 10305 /
+          DIRTY_PAGE 拦住）。
+        * 响应按 `source_id` 回填本地 `translation.sid`；空内容被删/跳过（无 id）时清掉
+          旧 sid 并记录 warning。
+        * 旧服务端 404/405 → 回退逐条 POST + PUT（PUT 也带导入头，修掉 guard 问题）。
         """
         journal["stage"] = "translations"
         if not snapshot.translations:
@@ -1129,53 +1277,175 @@ class UploadOrchestrator:
                 item.update({"state": "failed", "error": f"服务端没有目标语言 {language} 的 target"})
                 self._save(journal)
                 raise RuntimeError(f"服务端项目没有目标语言 {language}（会话建壳时应已创建）")
-            item["state"] = "running"
-            self._save(journal)
+            server_fid = journal["files"].get(fid, {}).get("server_fid")
+            if not server_fid:
+                file_row = self.db.query_one("SELECT sid FROM file WHERE fid = ?", (fid,))
+                server_fid = file_row["sid"] if file_row else None
+            if not server_fid:
+                item.update({"state": "failed", "error": f"页 {fid} 没有服务端 id"})
+                self._save(journal)
+                raise RuntimeError(f"页 {fid} 没有服务端 id，无法上传译文")
+            server_sid_by_slid = {
+                str(row["slid"]): (str(row["sid"]) if row["sid"] else None)
+                for row in self.db.query_all("SELECT slid, sid FROM source WHERE fid = ?", (fid,))
+            }
+            entries: list[dict[str, Any]] = []
             for row in rows:
                 slid, content = row[0], row[1] if len(row) > 1 else ""
                 proofread = str(row[2] or "") if len(row) > 2 else ""
                 selected = bool(row[3]) if len(row) > 3 else False
-                source_row = self.db.query_one("SELECT sid FROM source WHERE slid = ?", (slid,))
-                server_sid = source_row["sid"] if source_row else None
+                server_sid = server_sid_by_slid.get(str(slid))
                 if not server_sid:
                     item.update({"state": "failed", "error": f"原文 {slid} 没有服务端 id"})
                     self._save(journal)
                     raise RuntimeError(f"原文 {slid} 没有服务端 id，无法上传译文")
-                response = self.client.create_translation(
-                    str(server_sid), content=content, target_id=target_id, session_id=session_id
+                payload: dict[str, Any] = {"source_id": server_sid, "content": content}
+                if proofread:
+                    payload["proofread_content"] = proofread
+                if selected:
+                    payload["selected"] = True
+                entries.append(
+                    {
+                        "slid": str(slid),
+                        "server_sid": server_sid,
+                        "content": content,
+                        "proofread": proofread,
+                        "selected": selected,
+                        "payload": payload,
+                    }
                 )
-                translation = response.get("translation") if isinstance(response, dict) else None
-                server_tlid = (translation or {}).get("id") if isinstance(translation, dict) else response.get("id")
-                if server_tlid:
-                    with self.db.transaction() as conn:
-                        conn.execute(
-                            "UPDATE translation SET sid = ?, updated_at = ? WHERE slid = ? AND target_language = ?",
-                            (str(server_tlid), self._now(), slid, language),
-                        )
-                # 校对内容 / 选定状态：只有本地有值才 PUT（POST 已清空服务端旧值）
-                if proofread or selected:
-                    if not server_tlid:
-                        server_tlid = self._resolve_server_translation_id(server_sid, target_id, language)
-                    if server_tlid:
-                        body: dict[str, Any] = {}
-                        if proofread:
-                            body["proofread_content"] = proofread
-                        if selected:
-                            body["selected"] = True
-                        self.client.edit_translation(str(server_tlid), **body)
-                        if selected:
-                            # 同一 (source,target) 只有一个我的译文 id；记到本地 journal 可追溯
-                            item["proofread_updated"] = int(item.get("proofread_updated") or 0) + 1
-                    else:
-                        # 无法拿到服务端译文 id：记录但不阻断（不丢 content）
-                        item.setdefault("warnings", []).append(f"校对/选定未能上传（缺 server translation id）: {slid}@{language}")
+            item["state"] = "running"
+            item["error"] = None
+            self._save(journal)
+            try:
+                self._create_translations_batch(
+                    str(server_fid), target_id, language, entries, item, session_id
+                )
+            except ServerError as exc:
+                if exc.status_code in (404, 405):
+                    self._create_translations_legacy(
+                        target_id, language, entries, item, session_id
+                    )
+                else:
+                    raise
             item.update({"state": "done", "count": len(rows)})
             self._recompute_progress(journal)
             self._save(journal)
 
+    def _create_translations_batch(
+        self,
+        server_fid: str,
+        target_id: str,
+        language: str,
+        entries: list[dict[str, Any]],
+        item: dict[str, Any],
+        session_id: str,
+    ) -> None:
+        """`translations:batch` 分块 upsert（≤500/批），按 source_id 回填本地 `translation.sid`。"""
+        proofread_updated = int(item.get("proofread_updated") or 0)
+        for chunk in self._chunks(entries, BATCH_TRANSLATION_LIMIT):
+            response = self.client.create_translations_batch(
+                server_fid,
+                target_id=target_id,
+                translations=[entry["payload"] for entry in chunk],
+                session_id=session_id,
+            )
+            returned = response.get("translations")
+            if not isinstance(returned, list) or len(returned) != len(chunk):
+                got = len(returned) if isinstance(returned, list) else type(returned).__name__
+                raise ServerError(
+                    200,
+                    "UNEXPECTED_SHAPE",
+                    f"批量上传译文返回条数不符: 期望 {len(chunk)}，得到 {got}",
+                )
+            by_source = {
+                str(result["source_id"]): result
+                for result in returned
+                if isinstance(result, dict) and result.get("source_id")
+            }
+            now = self._now()
+            with self.db.transaction() as conn:
+                for index, entry in enumerate(chunk):
+                    result = by_source.get(entry["server_sid"])
+                    if result is None:
+                        result = returned[index] if isinstance(returned[index], dict) else {}
+                    action = str(result.get("action") or "")
+                    server_tlid = result.get("id")
+                    if server_tlid:
+                        conn.execute(
+                            "UPDATE translation SET sid = ?, updated_at = ? "
+                            "WHERE slid = ? AND target_language = ?",
+                            (str(server_tlid), now, entry["slid"], language),
+                        )
+                        if entry["proofread"] or entry["selected"]:
+                            proofread_updated += 1
+                        continue
+                    if entry["content"] != "":
+                        raise ServerError(
+                            200,
+                            "UNEXPECTED_SHAPE",
+                            f"批量上传译文缺少 id（action={action or '?'}）",
+                        )
+                    # 空内容 = 服务端删除（deleted）或无既有译文跳过（skipped）：本地不保留旧 sid
+                    conn.execute(
+                        "UPDATE translation SET sid = NULL, updated_at = ? "
+                        "WHERE slid = ? AND target_language = ?",
+                        (now, entry["slid"], language),
+                    )
+                    if entry["proofread"] or entry["selected"]:
+                        item.setdefault("warnings", []).append(
+                            f"校对/选定未能上传（服务端 {action or 'skipped'}）: {entry['slid']}@{language}"
+                        )
+        item["proofread_updated"] = proofread_updated
+
+    def _create_translations_legacy(
+        self,
+        target_id: str,
+        language: str,
+        entries: list[dict[str, Any]],
+        item: dict[str, Any],
+        session_id: str,
+    ) -> None:
+        """旧服务端回退：逐条 POST 译文 + 有校对/选定时 PUT（**带导入头** 以重算 guard_hash）。"""
+        for entry in entries:
+            response = self.client.create_translation(
+                entry["server_sid"],
+                content=entry["content"],
+                target_id=target_id,
+                session_id=session_id,
+            )
+            translation = response.get("translation") if isinstance(response, dict) else None
+            server_tlid = (translation or {}).get("id") if isinstance(translation, dict) else response.get("id")
+            if server_tlid:
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        "UPDATE translation SET sid = ?, updated_at = ? WHERE slid = ? AND target_language = ?",
+                        (str(server_tlid), self._now(), entry["slid"], language),
+                    )
+            if entry["proofread"] or entry["selected"]:
+                if not server_tlid:
+                    server_tlid = self._resolve_server_translation_id(
+                        entry["server_sid"], target_id, language
+                    )
+                if server_tlid:
+                    body: dict[str, Any] = {}
+                    if entry["proofread"]:
+                        body["proofread_content"] = entry["proofread"]
+                    if entry["selected"]:
+                        body["selected"] = True
+                    self.client.edit_translation(
+                        str(server_tlid), session_id=session_id, **body
+                    )
+                    item["proofread_updated"] = int(item.get("proofread_updated") or 0) + 1
+                else:
+                    # 无法拿到服务端译文 id：记录但不阻断（不丢 content）
+                    item.setdefault("warnings", []).append(
+                        f"校对/选定未能上传（缺 server translation id）: {entry['slid']}@{language}"
+                    )
+
     def _resolve_server_translation_id(self, server_source_id: str, target_id: str, language: str) -> str | None:
         """POST 译文没有返回 id（或响应形状不同）时，从 GET /v1/files/<fid>/sources?target_id= 的
-        my_translation.id 兜底找服务端译文 id（用于 PUT proofread/selected）。"""
+        my_translation.id 兜底找服务端译文 id（仅旧服务端回退路径用于 PUT proofread/selected）。"""
         try:
             file_row = self.db.query_one("SELECT f.sid AS fid FROM source s JOIN file f ON f.fid = s.fid WHERE s.sid = ?", (server_source_id,))
             server_fid = file_row["fid"] if file_row else None

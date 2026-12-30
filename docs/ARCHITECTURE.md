@@ -1,6 +1,6 @@
 # 架构说明（概览）
 
-本文是 MoeFlow Client 0.4.1 的工程概览，面向想阅读/修改源码的人。实现细节以 `src/moeflow_client/` 与测试为准；网页/后端 monorepo 为私有仓库，本仓库只包含客户端与前端构建产物。
+本文是 MoeFlow Client 0.4.2 的工程概览，面向想阅读/修改源码的人。实现细节以 `src/moeflow_client/` 与测试为准；网页/后端 monorepo 为私有仓库，本仓库只包含客户端与前端构建产物。
 
 ## 1. 运行形态
 
@@ -39,7 +39,7 @@
 | `api/llm.py`、`llm/` | 本地 LLM 配置/会话/用量；Ollama 与 OpenAI 兼容端点；`llm_profiles.json` |
 | `api/ocr.py`、`ocr/` | PP-OCRv6 + 韩语 OCR 引擎、设置与任务 |
 | `api/detect.py`、`detect/` | RT-DETRv2 文本块检测、异步任务与阈值/设备设置 |
-| `api/fonts*`、`local_fonts.py`、`fonts/` | 字体库、字体目录扫描、字体识别（Gakusan / 库驱动候选） |
+| `api/fonts*`、`local_fonts.py`、`fonts/` | 字体库、字体目录扫描、字体识别（库/系统字体目录候选；旧 Gakusan 仅作显式兼容路径） |
 | `api/exports.py`、`exporting.py`、`psd_export.py` | 本地导出（ZIP / txt / PSD）与 psd-studio CLI 桥接 |
 | `api/export_browser.py`、`whiten_layers.py`、`whiten_generative.py`、`generative_settings.py` | 导出浏览：涂白预计算、图层状态、生成式重涂与算力设置 |
 | `client_data_dir.py`、`storage.py`、`db.py`、`models.py`、`ids.py` | 数据目录指针/迁移、存储、SQLite schema、数据模型与 ID |
@@ -83,7 +83,7 @@
 ## 6. 导出浏览与生成式重涂（概要）
 
 - 前端导出浏览请求本机 `/local/v1/export-browser/*`；后端按页面/设置生成或复用（缓存）Safe / hybrid / 生成式图层，并提供图层状态持久化（`cache/export_browser/...`）。
-- 生成式重涂：LaMa-Manga fp16 ONNX，512×512 窗口、掩膜/低置信确认；模型路径、算力设置、回退语义见 `whiten_generative.py`、`generative_settings.py` 与 R31 发布说明。
+- 生成式重涂：LaMa-Manga fp16 ONNX，512×512 窗口、掩膜/低置信确认；R32 起 DirectML 可用兼容模型（`lama-manga_fp16_dml.onnx`，权重不变的图变换）在 GPU 上运行，缺兼容模型或失败时自动回退 CPU；模型路径、算力设置、回退语义见 `whiten_generative.py`、`generative_settings.py` 与 R32 发布说明。
 - PSD 导出：`psd_export.py` 把导出计划（含图层顺序/可见性/生成式层）交给 `tools/psd-studio/cli.mjs`，在临时目录生成 PSD 并打包返回；Node 不可用/依赖缺失时返回明确的 422 错误。
 
 ## 7. 测试策略

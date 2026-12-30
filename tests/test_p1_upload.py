@@ -9,7 +9,8 @@
    → seal → 本地 `mode=mirrored`；
 2. **断点续传**：第 2 页 500 → 重试，第 1 页不重传、服务端不重复；
 3. **幂等**：同一 upid 重放不建第二个项目（甚至本地日志全丢也一样）；
-4. **失败回滚**：中途失败 → `import:rollback` 预演 → 执行 → 服务端项目被删、本地解绑。
+4. **成功回滚**（R32）：仅上传成功后短窗口内可回滚；预演 → 执行 → 服务端项目被删、本地解绑。
+   失败 / 草稿 / 已回滚状态不再允许回滚（见 `test_rollback_gating.py`）。
 
 运行：.venv\\Scripts\\python.exe -m pytest tests/test_p1_upload.py -v
 """
@@ -285,10 +286,16 @@ def test_resume_after_midway_failure_does_not_reupload_done_pages(
     assert failed["state"] == "failed"
     assert failed["stage"] == "files"
     assert failed["last_error"]["status"] == 500
-    assert failed["progress"]["files_done"] == 1, "第 1 页已完成，进度必须已落盘"
-    assert fake.upload_attempts == ["p001.png", "p002.png"]
+    # 3 页按最多 3 路并发上传：p002 失败后不再派发新页，但在飞的 p001/p003 会跑完
+    # 并如实落盘（第 1 页已完成，进度必须已落盘）；至少完成 1 页，不可能全丢。
+    assert failed["progress"]["files_done"] >= 1, "已完成页面必须在失败前落盘"
+    first_attempts = list(fake.upload_attempts)
+    assert first_attempts.count("p001.png") == 1
+    assert first_attempts.count("p002.png") == 1
+    assert first_attempts.count("p003.png") in (0, 1)
     server_pid = failed["server"]["project_id"]
-    assert [f["name"] for f in fake.project_files(server_pid)] == ["p001.png"]
+    failed_names = {f["name"] for f in fake.project_files(server_pid)}
+    assert "p001.png" in failed_names and "p002.png" not in failed_names
 
     # 重试（同一 upid、同一会话）→ 从第 2 页继续
     start(api, upid)
@@ -298,7 +305,7 @@ def test_resume_after_midway_failure_does_not_reupload_done_pages(
     attempts = fake.upload_attempts
     assert attempts.count("p001.png") == 1, f"已完成页绝不能重传: {attempts}"
     assert attempts.count("p002.png") == 2, f"失败页应重试一次: {attempts}"
-    assert attempts.count("p003.png") == 1
+    assert attempts.count("p003.png") == 1, f"已完成的 p003 / 未开始的 p003 都只应传一次: {attempts}"
     assert [f["name"] for f in fake.project_files(server_pid)] == ["p001.png", "p002.png", "p003.png"]
     assert len(fake.sessions) == 1, "续传必须复用同一个导入会话"
     assert final["attempts"] == 2
@@ -395,22 +402,21 @@ def test_duplicate_upload_session_post_returns_same_session(api: Asgi, fake: Fak
 
 
 # ---------------------------------------------------------------------------
-# 4. 失败回滚：中途失败 → 预演 → 执行 → 服务端项目被删 + 本地解绑
+# 4. 成功后回滚（R32）：预演 → 执行 → 服务端项目被删 + 本地解绑
 # ---------------------------------------------------------------------------
-def test_rollback_after_failure_deletes_server_project(api: Asgi, app, fake: FakeMoeFlowServer):
+def test_rollback_after_success_deletes_server_project(api: Asgi, app, fake: FakeMoeFlowServer):
     pid = make_project(api)["pid"]
     pages = import_pages(api, pid, ["p001.png", "p002.png", "p003.png"])
     save_boxes(api, pages[0]["fid"], [BOX_1])
 
     journal = new_session(api, pid)
     upid = journal["upid"]
-    fake.fail_upload_of("p002.png", times=99)  # 一直失败
     start(api, upid)
-    failed = wait_terminal(api, upid)
-    assert failed["state"] == "failed"
-    server_pid = failed["server"]["project_id"]
+    succeeded = wait_terminal(api, upid)
+    assert succeeded["state"] == "succeeded", succeeded.get("last_error")
+    server_pid = succeeded["server"]["project_id"]
     assert server_pid in fake.projects
-    assert [f["name"] for f in fake.project_files(server_pid)] == ["p001.png"]
+    assert [f["name"] for f in fake.project_files(server_pid)] == ["p001.png", "p002.png", "p003.png"]
 
     # -- 预演：只出计划，不动数据 --------------------------------------
     plan_res = api.post(f"{API}/upload/sessions/{upid}:rollback", json={"dry_run": True})
@@ -422,7 +428,7 @@ def test_rollback_after_failure_deletes_server_project(api: Asgi, app, fake: Fak
     assert plan["confirm_token"]
     assert plan["blockers"] == []
     assert plan["would_delete"]["project"] == 1
-    assert plan["would_delete"]["files"] == 1
+    assert plan["would_delete"]["files"] == 3
     assert server_pid in fake.projects, "预演绝不能删东西"
 
     # -- 执行：服务端项目真的没了 --------------------------------------
@@ -432,7 +438,7 @@ def test_rollback_after_failure_deletes_server_project(api: Asgi, app, fake: Fak
     assert server_pid in fake.deleted_projects
     assert server_pid not in fake.projects
     assert fake.project_files(server_pid) == []
-    assert fake.sessions[failed["server"]["session_id"]]["state"] == "ROLLED_BACK"
+    assert fake.sessions[succeeded["server"]["session_id"]]["state"] == "ROLLED_BACK"
 
     # -- 本地解绑 -------------------------------------------------------
     local = app.state.db.query_one("SELECT * FROM project WHERE pid = ?", (pid,))
@@ -445,9 +451,10 @@ def test_rollback_after_failure_deletes_server_project(api: Asgi, app, fake: Fak
     assert journal_after["state"] == "rolled_back"
     assert journal_after["rollback"]["result"]["dry_run"] is False
 
-    # -- 回滚幂等 + upid 一次性（下次必须换新 upid）---------------------
-    again = api.post(f"{API}/upload/sessions/{upid}:rollback", json={"dry_run": True}).json()
-    assert again["already"] is True
+    # -- R32：rolled_back 不再允许回滚（按钮隐藏 + 接口 409）；upid 一次性 ----------
+    again = api.post(f"{API}/upload/sessions/{upid}:rollback", json={"dry_run": True})
+    assert again.status_code == 409
+    assert again.json()["code"] == "ROLLBACK_ALREADY_DONE"
     start_res = api.post(f"{API}/upload/sessions/{upid}:start")
     assert start_res.status_code == 409
     assert start_res.json()["code"] == "UPLOAD_ROLLED_BACK"

@@ -1,4 +1,4 @@
-"""R31：生成式修图（LaMa-Manga）算力设置 —— 设备 / CPU 线程数。
+"""R31/R32：生成式修图（LaMa-Manga）算力设置 —— 设备 / CPU 线程数。
 
 用户反馈：「没有生成式修图模型使用算力的选项 应该在 设置页面 框选和ocr下方 本地限制
 上方增加相关设置页面」。本模块是该设置页的后端：持久化、校验、可用设备/生效设备推导。
@@ -11,22 +11,23 @@
 ```
 
 * 默认 `device="auto"`、`cpu_threads=null`（自动）。
-* **DirectML 实测结论（2026-12-30，Windows / onnxruntime 1.24.4 DirectML / Python 3.11，
-  LaMa-Manga fp16 ONNX）**：`ort.get_available_providers()` 含 `DmlExecutionProvider`，
-  且 `DmlExecutionProvider` 能正常加载 PP-OCRv6 det 与 RT-DETRv2；但对 LaMa-Manga fp16：
-  - 开启图优化（`ORT_ENABLE_ALL` / `ORT_ENABLE_BASIC`）时，`InferenceSession(providers=...)`
-    以 DML 初始化失败，抛 `UnicodeDecodeError: 'utf-8' codec can't decode byte 0xb2 ...`，
-    ONNX Runtime 自动回退 CPU（`session.get_providers() == ["CPUExecutionProvider"]`）；
-  - 关闭图优化（`ORT_DISABLE_ALL`）时 session 能加载（providers 含 DML），但第一次
-    `session.run` 抛同类 `UnicodeDecodeError`（位置随运行变化，疑 DML EP 报错路径损坏/算子不支持）。
-  - 结论：当前打包 ORT 的 DirectML **不能运行** LaMa-Manga；`DML_LAMA_COMPATIBLE = False`，
-    `auto` 解析为 CPU，`dml` 选项标记 `available=false`（PUT 拒绝，422）。如后续 ORT 升级
-    实测可用，把 `DML_LAMA_COMPATIBLE` 改为 `True`；临时试验可设环境变量
-    `MOEFLOW_LAMA_ALLOW_DML=1`（失败时 `whiten_generative` 仍会自动回退 CPU）。
+* **DirectML 结论（R32，2026-12-30，Windows / GTX 1070 / onnxruntime-directml 1.24.4 /
+  Python 3.11）**：R31 的 `UnicodeDecodeError` 是假象。真实错误是 DML 在执行 FFC 反变换的
+  `MatMul` 时抛 `E_INVALIDARG`（0x80070057，中文“参数错误。”，GBK 字节 `\\xb2\\xce...`）；
+  Python 绑定按 UTF-8 解码 C++ 错误消息失败，才变成 `UnicodeDecodeError`。
+  根因：LaMa-Manga 的 FFT 实现把复数乘法展开为 `MatMul`，其中 144 个节点的 B 操作数是
+  **5 维**（如 `[B, 192, H, W, 1]`）；ONNX `MatMul` 允许任意秩，DirectML EP 只支持 ≤4 维。
+  与 fp16/图优化无关（失败节点输入均为 float32；fp32 的 5 维 MatMul 最小复现同样失败）。
+  - 修复：附带 `lama-manga_fp16_dml.onnx` —— 只做图变换（把 5 维 B 的前导 batch 维合并成
+    1 维做 3 维 MatMul，再还原输出形状），权重不改、数值不变（CPU 上与原模型逐位一致）。
+    DML 可加载并运行；本机 512×512 单窗口约 0.42s（CPU 约 1.5s）。
+  - `DML_LAMA_COMPATIBLE = True`（指运行时 + 兼容模型）；但 `dml` 可用还要求兼容模型文件
+    存在（否则 `source="model_missing"`，`auto` 仍走 CPU）。显式保存 `dml` 但不可用/失败时
+    回退 CPU；`MOEFLOW_LAMA_ALLOW_DML=1` 保留为兼容性试验解锁（失败仍自动回退）。
 * `cpu_threads=null` = 自动：不设置 ORT `intra_op_num_threads`（由 ONNX Runtime 按物理核选择；
   本机 24 逻辑核实测 512×512 单窗口 ≈1.78s，优于强制 24 线程 ≈2.56s / 8 线程 ≈1.96s）；
   显式 `1..cpu_count` → `intra_op_num_threads`（同时用于 CPU 与 DML 回退 CPU 的会话）。
-* `auto`：DML 可用且兼容时优先 DirectML、CPU 兜底；当前 DirectML 不可用时用 CPU。
+* `auto`：DML provider + 兼容模型可用时优先 DirectML、CPU 兜底；否则用 CPU。
 * 生成任务仍由 `whiten_generative._GENERATION_LOCK` 全局串行（固定 1 路）；本设置不含并发数。
 """
 
@@ -49,9 +50,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {"device": DEFAULT_DEVICE, "cpu_threads": Non
 DML_PROVIDER = "DmlExecutionProvider"
 CPU_PROVIDER = "CPUExecutionProvider"
 
-#: 实测结论（详见模块 docstring）：当前 ONNX Runtime 的 DirectML 不能运行 LaMa-Manga fp16。
-#: 如未来 ORT/驱动修复，可改此常量；`MOEFLOW_LAMA_ALLOW_DML=1` 可临时解锁试验（失败自动回退 CPU）。
-DML_LAMA_COMPATIBLE = False
+#: 兼容模型文件名：LaMa-Manga fp16 的 DirectML 安全图变换版（见 whiten_generative / NOTICE）。
+DML_COMPAT_MODEL_FILENAME = "lama-manga_fp16_dml.onnx"
+
+#: R32 实测结论（详见模块 docstring）：DirectML + 兼容模型可运行 LaMa-Manga（5 维 MatMul 已展开）。
+#: 若未来 ORT/驱动变化导致不可用，可改回 False；`MOEFLOW_LAMA_ALLOW_DML=1` 可临时解锁（失败回退 CPU）。
+DML_LAMA_COMPATIBLE = True
 #: 允许解锁 DML 的环境变量（truthy：1/true/yes/on）
 ENV_ALLOW_DML = "MOEFLOW_LAMA_ALLOW_DML"
 
@@ -62,11 +66,17 @@ DML_INCOMPATIBLE_REASON = (
     "当前 ONNX Runtime 的 DirectML 与 LaMa-Manga 不兼容：实测无法加载/运行该模型，"
     "已自动使用 CPU（具体原因见 DirectML 实测说明）"
 )
-DML_INCOMPATIBLE_EVIDENCE = (
-    "onnxruntime 1.24.4 + onnxruntime-directml（Windows / Python 3.11，LaMa-Manga fp16）："
-    "开启图优化时 DmlExecutionProvider 会话初始化抛 UnicodeDecodeError 并回退 CPU；"
-    "关闭图优化时 session 可加载但 run 抛 UnicodeDecodeError。CPUExecutionProvider 正常"
-    "（512×512 单窗口约 1.8s）。同机 DML 可正常加载 PP-OCRv6 det / RT-DETRv2。"
+DML_EVIDENCE = (
+    "R32 实测（onnxruntime-directml 1.24.4 / GTX 1070）：R31 的 UnicodeDecodeError 是 GBK "
+    "错误消息被按 UTF-8 解码所致；真实错误为 FFC 反变换 5 维 MatMul 触发 DirectML "
+    "E_INVALIDARG（0x80070057）。改用图变换兼容模型 lama-manga_fp16_dml.onnx 后 DML 可加载并"
+    "推理：512×512 单窗口约 0.42s（CPU 约 1.5s），与原 CPU 输出最大绝对误差约 7e-6。"
+)
+#: 兼容旧名（R31 的常量/测试可能引用）；内容即 R32 实测证据。
+DML_INCOMPATIBLE_EVIDENCE = DML_EVIDENCE
+DML_MODEL_MISSING_REASON = (
+    f"未找到 DirectML 兼容模型 {DML_COMPAT_MODEL_FILENAME}（需与原始 fp16 模型放在同一目录）；"
+    "auto 将使用 CPU"
 )
 
 
@@ -86,7 +96,7 @@ def available_providers() -> list[str]:
 
 
 def env_allows_dml() -> bool:
-    """`MOEFLOW_LAMA_ALLOW_DML=1`：仅用于在修复 ORT 后临时试验 DirectML（失败会自动回退 CPU）。"""
+    """`MOEFLOW_LAMA_ALLOW_DML=1`：兼容性试验解锁 DirectML（失败会自动回退 CPU）。"""
     return (os.environ.get(ENV_ALLOW_DML) or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
@@ -96,23 +106,34 @@ def dml_status(
     runtime_failure: str | None = None,
     compatible: bool | None = None,
     env_allow: bool | None = None,
+    model_available: bool = True,
+    model_file: str | None = None,
 ) -> dict[str, Any]:
     """DirectML 可用性/兼容性摘要（供 API/UI 明确展示；纯函数，不加载模型）。
 
-    `available` = provider 存在 且（实测兼容 或 env 解锁）且 本次进程内没有 DML 运行失败。
-    `compatible` 只反映模型/运行时实测兼容性；env 解锁不会把它改成 True。
+    `available` = provider 存在 且（实测兼容 或 env 解锁）且 兼容模型文件存在 且 本次进程内
+    没有 DML 运行失败。`compatible` 只反映模型/运行时实测兼容性；env 解锁不会把它改成 True。
+    兼容模型缺失时 `available=False`、`source="model_missing"`，`auto` 会安全使用 CPU。
     """
     plist = list(providers) if providers is not None else available_providers()
     provider_available = DML_PROVIDER in set(plist)
     compat = DML_LAMA_COMPATIBLE if compatible is None else bool(compatible)
     allow = env_allows_dml() if env_allow is None else bool(env_allow)
-    available = bool(provider_available and (compat or allow) and not runtime_failure)
+    model_ok = bool(model_available)
+    model_name = model_file or DML_COMPAT_MODEL_FILENAME
+    available = bool(provider_available and (compat or allow) and model_ok and not runtime_failure)
     if runtime_failure:
         reason = f"DirectML 运行失败，已回退 CPU：{runtime_failure}"
         source = "runtime_fallback"
     elif not provider_available:
         reason = DML_UNAVAILABLE_REASON
         source = "unavailable"
+    elif not model_ok:
+        reason = (
+            f"未找到 DirectML 兼容模型 {model_name}（需与原始 fp16 模型放在同一目录）；"
+            "auto 将使用 CPU"
+        )
+        source = "model_missing"
     elif not (compat or allow):
         reason = DML_INCOMPATIBLE_REASON
         source = "incompatible"
@@ -126,11 +147,13 @@ def dml_status(
         "provider": DML_PROVIDER,
         "provider_available": bool(provider_available),
         "compatible": bool(compat),
+        "model_available": model_ok,
+        "model_file": model_name,
         # 实测值：本模块发布时确实做过 DirectML/LaMa 兼容性实测（见模块 docstring）
         "tested": True,
         "available": available,
         "reason": reason,
-        "evidence": DML_INCOMPATIBLE_EVIDENCE,
+        "evidence": DML_EVIDENCE,
         "source": source,
     }
 
@@ -314,6 +337,7 @@ def validate_update(
     *,
     providers: list[str] | None = None,
     cpu_count_value: int | None = None,
+    dml_model_available: bool = True,
 ) -> dict[str, Any]:
     """校验 PUT 的部分字段并返回合并后的完整设置（不写盘）。错误 → GenerativeSettingsError。"""
     if not isinstance(payload, dict):
@@ -329,7 +353,8 @@ def validate_update(
                 f"device 必须是 {' / '.join(DEVICE_IDS)} 之一，收到 {dev!r}",
             )
         dev = dev.strip().lower()
-        opt = next(o for o in device_options(plist) if o["id"] == dev)
+        dml_info = dml_status(plist, model_available=dml_model_available)
+        opt = next(o for o in device_options(plist, dml=dml_info) if o["id"] == dev)
         if not opt["available"]:
             raise GenerativeSettingsError(
                 "GENERATIVE_DEVICE_UNAVAILABLE",
@@ -437,6 +462,9 @@ __all__ = [
     "DML_INCOMPATIBLE_EVIDENCE",
     "DML_INCOMPATIBLE_REASON",
     "DML_LAMA_COMPATIBLE",
+    "DML_COMPAT_MODEL_FILENAME",
+    "DML_EVIDENCE",
+    "DML_MODEL_MISSING_REASON",
     "DML_PROVIDER",
     "DML_UNAVAILABLE_REASON",
     "ENV_ALLOW_DML",

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from typing import Any, Callable
 
@@ -23,7 +24,14 @@ from ..ids import PREFIX_UPLOAD, new_id
 from ..storage import StorageManager
 from . import journal as jr
 from .orchestrator import UPID_META_KEY, UploadLimitBlocked, UploadOrchestrator
-from .server import ServerClient
+from .rollback_gate import (
+    local_change_signals,
+    local_rollback_reasons,
+    resolve_completion_anchor,
+    resolve_fresh_window_ms,
+    server_error_info,
+)
+from .server import ServerClient, ServerError
 
 __all__ = ["UploadManager", "DESTINATION_KEYS"]
 
@@ -49,6 +57,7 @@ class UploadManager:
         server: ServerConfig,
         transport: httpx.BaseTransport | None = None,
         now_fn: Callable[[], int] = now_ms,
+        rollback_fresh_window_ms: int | None = None,
     ):
         self.db = db
         self.storage = storage
@@ -56,6 +65,8 @@ class UploadManager:
         self.store = jr.JournalStore(data_dir)
         self.transport = transport
         self._now = now_fn
+        #: R32：上传成功后多久内允许回滚（默认 10 分钟；环境变量/构造参数可调）
+        self.rollback_fresh_window_ms = resolve_fresh_window_ms(rollback_fresh_window_ms)
         self._lock = threading.RLock()
         self._runners: dict[str, threading.Thread] = {}
         #: task-291：手动修改即时上推管理器（由 app.py 注入；None = 旧用法/测试）
@@ -189,21 +200,14 @@ class UploadManager:
                 self._runners.pop(upid, None)
 
     # ------------------------------------------------------------------
-    # 回滚
+    # 回滚（R32：仅上传成功后短窗口 + 本地无改动；服务端准入由 dry-run 判定）
     # ------------------------------------------------------------------
     def rollback(self, upid: str, *, dry_run: bool = True, acknowledge_exported: bool = False) -> dict[str, Any]:
         journal = self._require(upid)
-        if journal.get("state") == jr.STATE_ROLLED_BACK:
-            return {"dry_run": dry_run, "already": True, "journal": journal}
-        if self._is_running(upid):
-            raise ApiError(409, "UPLOAD_RUNNING", "上传正在进行中；请等它结束或失败后再回滚", upid=upid)
-        if not journal.get("server", {}).get("project_id"):
-            raise ApiError(
-                409,
-                "UPLOAD_NOT_BOUND",
-                "这个上传会话还没有在服务端建出项目（建会话阶段就失败了），没有可回滚的东西",
-                upid=upid,
-            )
+        # 本地策略闸（状态 / 10 分钟窗口 / 本地改动）：不通过就不打服务端。
+        # 服务端 24h 窗口 / 内容 guard / 权限留给 orchestrator.rollback 的 dry-run 判定，
+        # 这样 4xx 能保留服务端原状态与业务码（见下方 except ServerError）。
+        self._ensure_rollback_allowed(journal, now=self._now())
         self._require_server()
         client = self._make_client()
         try:
@@ -218,8 +222,365 @@ class UploadManager:
             return orchestrator.rollback(
                 journal, dry_run=dry_run, acknowledge_exported=acknowledge_exported
             )
+        except ServerError as exc:
+            # P2：服务端拒绝（409/403/400…）原样透传状态 / 业务码 / message / blockers / hint，
+            # 不能变成 FastAPI 的未处理异常（本地 500），更不能误判成功。
+            raise self._rollback_api_error(exc, upid=upid) from exc
+        except RuntimeError as exc:
+            # dry-run 响应缺 plan_hash/confirm_token 等形状异常 → 502（不是 500，也不是成功）
+            raise ApiError(
+                502,
+                "ROLLBACK_RESPONSE_INVALID",
+                f"服务端回滚响应异常：{exc}",
+                upid=upid,
+            ) from exc
         finally:
             client.close()
+
+    def rollback_availability(self, upid: str) -> dict[str, Any]:
+        """`GET /local/v1/upload/sessions/<upid>/rollback-availability`。
+
+        返回 `{available, reasons, blockers, expires_in, deadline, ...}`：
+        - 本地策略（状态 / 10 分钟窗口 / 本地改动）先在本地判定，不通过不访问服务端；
+        - 通过后用 `GET /v1/import/sessions/<sid>` 的 `rollback.allowed/reasons/expires_in`
+          与 `POST /v1/projects/<pid>/import:rollback {dry_run:true}` 做最终判定；
+        - dry-run 返回 `already` / `blockers` 非空 / 4xx → `available=false`，按钮隐藏；
+        - `expires_in` / `deadline` 是本地 10 分钟窗口与服务端窗口的较小值。
+        - 本接口本身失败（网络等）也应让前端隐藏按钮；这里返回 200 + available=false。
+        """
+        journal = self._require(upid)
+        now = self._now()
+        pid = str(journal["pid"])
+        project = self._project_row(pid)
+        running = self._is_running(upid)
+        _, anchor_source = resolve_completion_anchor(
+            journal, project_updated_at=(project or {}).get("updated_at")
+        )
+        anchor = self._ensure_completion_anchor(journal, project, now=now)
+        signals = local_change_signals(self.db, pid, anchor)
+        reasons, details = local_rollback_reasons(
+            journal,
+            project,
+            anchor_ms=anchor,
+            now_ms=now,
+            window_ms=self.rollback_fresh_window_ms,
+            signals=signals,
+        )
+        if running:
+            reasons.insert(0, "UPLOAD_RUNNING")
+            reasons = self._dedupe_reasons(reasons)
+        window_minutes = round(self.rollback_fresh_window_ms / 60_000.0, 2)
+        result: dict[str, Any] = {
+            "available": False,
+            "reasons": reasons,
+            "blockers": [],
+            "expires_in": 0,
+            "deadline": None,
+            "window_minutes": window_minutes,
+            "completed_at": anchor,
+            "anchor_source": anchor_source,
+            "local": {
+                **signals,
+                "project_dirty": bool(project is not None and int(project["dirty"] or 0)),
+                "window_deadline": details.get("deadline"),
+            },
+            "server": None,
+            "checked_at": now,
+        }
+        if reasons:
+            return result
+        if not self.server.configured:
+            result["reasons"] = ["SERVER_NOT_CONFIGURED"]
+            return result
+        if not self.server.token:
+            result["reasons"] = ["LOGIN_REQUIRED"]
+            return result
+
+        info, server_reasons, blockers, server_error = self._inspect_server_rollback(journal)
+        result["server"] = info
+        if blockers:
+            result["blockers"] = blockers
+        if server_error:
+            result["server_error"] = server_error
+        reasons = list(server_reasons)
+
+        local_deadline = int(anchor) + self.rollback_fresh_window_ms if anchor is not None else now
+        deadline = local_deadline
+        server_expires = info.get("expires_in")
+        if isinstance(server_expires, (int, float)) and not isinstance(server_expires, bool) and server_expires > 0:
+            deadline = min(deadline, now + int(server_expires) * 1000)
+        remaining_ms = deadline - now
+        if remaining_ms <= 0 and not reasons:
+            reasons.append("ROLLBACK_WINDOW_EXPIRED")
+        result["reasons"] = self._dedupe_reasons(reasons)
+        if not reasons and remaining_ms > 0:
+            result["available"] = True
+            result["deadline"] = int(deadline)
+            result["expires_in"] = math.ceil(remaining_ms / 1000.0)
+        return result
+
+    def _inspect_server_rollback(
+        self, journal: dict[str, Any]
+    ) -> tuple[dict[str, Any], list[str], list[Any], dict[str, Any] | None]:
+        """查服务端会话准入 + dry-run；返回 (session_info, reasons, blockers, server_error)。"""
+        server = journal.get("server") or {}
+        session_id = str(server.get("session_id") or "")
+        project_id = str(server.get("project_id") or "")
+        info: dict[str, Any] = {
+            "session_id": session_id,
+            "project_id": project_id,
+            "state": None,
+            "allowed": None,
+            "reasons": [],
+            "expires_in": None,
+            "window_hours": None,
+        }
+        reasons: list[str] = []
+        blockers: list[Any] = []
+        error: dict[str, Any] | None = None
+        if not session_id:
+            return info, ["SERVER_SESSION_MISSING"], blockers, error
+        client = self._make_client()
+        try:
+            try:
+                payload = client.get_session(session_id)
+            except ServerError as exc:
+                error = server_error_info(exc)
+                blockers = list(error.get("blockers") or [])
+                status = int(error.get("status") or 0)
+                if status == 404 or error.get("code") == 10301:
+                    reasons.append("SERVER_SESSION_NOT_FOUND")
+                elif status == 401:
+                    reasons.append("LOGIN_REQUIRED")
+                elif status == 0:
+                    reasons.append("SERVER_UNREACHABLE")
+                elif status == 403:
+                    reasons.append("SERVER_ROLLBACK_FORBIDDEN")
+                else:
+                    reasons.append("SERVER_CHECK_FAILED")
+                return info, reasons, blockers, error
+
+            session = (
+                payload.get("session")
+                if isinstance(payload, dict) and isinstance(payload.get("session"), dict)
+                else payload
+            )
+            if not isinstance(session, dict):
+                return (
+                    info,
+                    ["SERVER_CHECK_FAILED"],
+                    blockers,
+                    {
+                        "status": 200,
+                        "code": "UNEXPECTED_SHAPE",
+                        "message": "导入会话详情返回形状无法识别",
+                        "blockers": [],
+                        "hint": None,
+                        "error": None,
+                    },
+                )
+            rollback = session.get("rollback") if isinstance(session.get("rollback"), dict) else {}
+            info["state"] = session.get("state")
+            info["allowed"] = bool(rollback.get("allowed"))
+            info["reasons"] = [str(item) for item in (rollback.get("reasons") or [])]
+            expires = rollback.get("expires_in")
+            if isinstance(expires, (int, float)) and not isinstance(expires, bool):
+                info["expires_in"] = int(expires)
+            info["window_hours"] = rollback.get("window_hours")
+            if not info["allowed"]:
+                reasons.append("SERVER_ROLLBACK_NOT_ALLOWED")
+            elif info["expires_in"] is not None and info["expires_in"] <= 0:
+                reasons.append("SERVER_ROLLBACK_WINDOW_EXPIRED")
+            session_project = session.get("project_id")
+            if session_project and str(session_project) != project_id:
+                reasons.append("SERVER_PROJECT_MISMATCH")
+            if reasons:
+                return info, reasons, blockers, error
+
+            try:
+                # dry-run 用 acknowledge_exported=false：任何 blocker（含「已有成功导出」）都隐藏按钮。
+                plan = client.rollback_project(
+                    project_id, dry_run=True, acknowledge_exported=False
+                )
+            except ServerError as exc:
+                error = server_error_info(exc)
+                blockers = list(error.get("blockers") or [])
+                status = int(error.get("status") or 0)
+                if status == 409 and blockers:
+                    reasons.append("SERVER_ROLLBACK_BLOCKED")
+                elif status == 403:
+                    reasons.append("SERVER_ROLLBACK_FORBIDDEN")
+                elif status == 404:
+                    reasons.append("SERVER_SESSION_NOT_FOUND")
+                elif status == 401:
+                    reasons.append("LOGIN_REQUIRED")
+                elif status == 0:
+                    reasons.append("SERVER_UNREACHABLE")
+                elif status == 400:
+                    reasons.append("SERVER_ROLLBACK_REJECTED")
+                else:
+                    reasons.append("SERVER_CHECK_FAILED")
+                return info, reasons, blockers, error
+
+            if not isinstance(plan, dict):
+                reasons.append("SERVER_CHECK_FAILED")
+                return info, reasons, blockers, error
+            plan_project = plan.get("project_id")
+            if plan_project and str(plan_project) != project_id:
+                reasons.append("SERVER_PROJECT_MISMATCH")
+            plan_blockers = plan.get("blockers")
+            if isinstance(plan_blockers, list) and plan_blockers:
+                blockers = list(plan_blockers)
+                reasons.append("SERVER_ROLLBACK_BLOCKED")
+            if plan.get("already"):
+                reasons.append("SERVER_ALREADY_ROLLED_BACK")
+            return info, self._dedupe_reasons(reasons), blockers, error
+        finally:
+            client.close()
+
+    @staticmethod
+    def _dedupe_reasons(items: list[str]) -> list[str]:
+        seen: set[str] = set()
+        out: list[str] = []
+        for item in items:
+            if item not in seen:
+                seen.add(item)
+                out.append(item)
+        return out
+
+    def _project_row(self, pid: str) -> dict[str, Any] | None:
+        row = self.db.query_one(
+            "SELECT pid, mode, sid, dirty, updated_at FROM project WHERE pid = ?", (pid,)
+        )
+        return dict(row) if row is not None else None
+
+    def _ensure_completion_anchor(
+        self, journal: dict[str, Any], project: dict[str, Any] | None, *, now: int
+    ) -> int | None:
+        """惰性写入并持久化上传完成锚点（旧日志兜底；dry-run 刷新 journal 后仍不漂移）。"""
+        anchor, _source = resolve_completion_anchor(
+            journal, project_updated_at=(project or {}).get("updated_at")
+        )
+        if anchor is None:
+            return None
+        if journal.get("completed_at") != anchor:
+            journal["completed_at"] = anchor
+            self.store.save(journal, now_ms=now)
+        return anchor
+
+    def _ensure_rollback_allowed(self, journal: dict[str, Any], *, now: int) -> None:
+        """本地回滚闸（防绕过）：不通过抛 409 业务码；通过后由 orchestrator 调服务端 dry-run。"""
+        pid = str(journal["pid"])
+        upid = str(journal["upid"])
+        project = self._project_row(pid)
+        anchor = self._ensure_completion_anchor(journal, project, now=now)
+        signals = local_change_signals(self.db, pid, anchor)
+        reasons, details = local_rollback_reasons(
+            journal,
+            project,
+            anchor_ms=anchor,
+            now_ms=now,
+            window_ms=self.rollback_fresh_window_ms,
+            signals=signals,
+        )
+        if self._is_running(upid):
+            reasons.insert(0, "UPLOAD_RUNNING")
+        reasons = self._dedupe_reasons(reasons)
+        if not reasons:
+            return
+        reason_set = set(reasons)
+        window_minutes = self.rollback_fresh_window_ms / 60_000.0
+        if "UPLOAD_RUNNING" in reason_set:
+            raise ApiError(409, "UPLOAD_RUNNING", "上传正在进行中；请等它结束或失败后再回滚", upid=upid)
+        if "UPLOAD_NOT_BOUND" in reason_set:
+            raise ApiError(
+                409,
+                "UPLOAD_NOT_BOUND",
+                "这个上传会话还没有在服务端建出项目（建会话阶段就失败了），没有可回滚的东西",
+                upid=upid,
+            )
+        if "ROLLBACK_NOT_SUCCEEDED" in reason_set:
+            state = str(journal.get("state") or "")
+            if state == jr.STATE_ROLLED_BACK:
+                raise ApiError(
+                    409,
+                    "ROLLBACK_ALREADY_DONE",
+                    "该上传会话已回滚，无需重复回滚；服务端 upid 一次性，请重新上传",
+                    upid=upid,
+                    state=state,
+                )
+            raise ApiError(
+                409,
+                "ROLLBACK_NOT_SUCCEEDED",
+                f"只有刚上传成功且仍在回滚窗口内的会话可以回滚（当前状态：{state or 'unknown'}）",
+                upid=upid,
+                state=state,
+            )
+        if "ROLLBACK_WINDOW_EXPIRED" in reason_set:
+            raise ApiError(
+                409,
+                "ROLLBACK_WINDOW_EXPIRED",
+                f"已超过可回滚时间窗（上传完成后 {window_minutes:g} 分钟内可回滚），服务端项目不再从此处撤销",
+                upid=upid,
+                window_minutes=window_minutes,
+                completed_at=anchor,
+                deadline=details.get("deadline"),
+            )
+        if reason_set & {"LOCAL_SYNC_PENDING", "LOCAL_MODIFIED", "LOCAL_CHANGED_AFTER_UPLOAD"}:
+            raise ApiError(
+                409,
+                "ROLLBACK_LOCAL_CHANGED",
+                "上传后本地已有修改或有待同步改动，不能再回滚整包；请先确认本地数据，或到网页端处理",
+                upid=upid,
+                reasons=reasons,
+                signals=signals,
+            )
+        if "PROJECT_MISSING" in reason_set:
+            raise ApiError(409, "ROLLBACK_PROJECT_MISSING", "本地项目已不存在，无法回滚服务端项目", upid=upid)
+        if "PROJECT_NOT_MIRRORED" in reason_set:
+            raise ApiError(
+                409,
+                "ROLLBACK_NOT_BOUND",
+                "本地项目当前不是已上传绑定状态，不能回滚服务端项目",
+                upid=upid,
+            )
+        if "ROLLBACK_ANCHOR_UNKNOWN" in reason_set:
+            raise ApiError(
+                409,
+                "ROLLBACK_WINDOW_UNKNOWN",
+                "无法确定上传完成时间（缺少完成锚点），为了安全不提供回滚；请重新上传",
+                upid=upid,
+            )
+        raise ApiError(409, "ROLLBACK_NOT_AVAILABLE", "当前不满足回滚条件", upid=upid, reasons=reasons)
+
+    @staticmethod
+    def _rollback_api_error(exc: ServerError, *, upid: str | None = None) -> ApiError:
+        """ServerError → 本地 ApiError：保留 4xx 状态 / 业务码 / message / blockers / hint。"""
+        info = server_error_info(exc)
+        status = int(info["status"] or 0)
+        code = info.get("code")
+        if code in (None, ""):
+            code = "ROLLBACK_SERVER_ERROR"
+        extra: dict[str, Any] = {
+            "upid": upid,
+            "upstream_status": status,
+            "upstream_code": info.get("code"),
+            "blockers": list(info.get("blockers") or []),
+            "hint": info.get("hint"),
+            "server_error": info,
+        }
+        if 400 <= status < 500:
+            if status == 401:
+                extra["online"] = True
+            return ApiError(status, code, str(info["message"]), **extra)
+        if status == 0:
+            return ApiError(
+                502,
+                "ROLLBACK_SERVER_UNREACHABLE",
+                str(info["message"]) or "无法连接服务器，请检查服务器地址与网络后重试",
+                **extra,
+            )
+        return ApiError(502, "ROLLBACK_SERVER_ERROR", str(info["message"]), **extra)
 
     # ------------------------------------------------------------------
     # 预检（只读；不建 journal、不建服务端项目）

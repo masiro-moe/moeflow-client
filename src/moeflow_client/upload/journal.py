@@ -26,7 +26,8 @@
                 "typeset": {"zh-CN": {"state":"done","count":2}},
                 "attach": {"state":"done","count":2}},
       "progress": {...}, "precheck": {...}, "last_error": null,
-      "rollback": null, "attempts": 0, "created_at":…, "updated_at":…
+      "rollback": null, "attempts": 0, "created_at":…, "updated_at":…,
+      "completed_at": null,           # R32：上传成功时刻（回滚新鲜窗口的锚点）
     }
 
 三种 item 状态对应 §3.4 的恢复动作：
@@ -93,6 +94,9 @@ def new_journal(*, upid: str, pid: str, dest: dict[str, Any], now_ms: int) -> di
         "rollback": None,
         "last_error": None,
         "attempts": 0,
+        # R32：上传成功时刻（毫秒）；成功后第一次回滚准入检查惰性回填并持久化。
+        # 旧日志没有该字段 → 回滚准入按 min(journal.updated_at, project.updated_at) 兜底。
+        "completed_at": None,
         "created_at": now_ms,
         "updated_at": now_ms,
     }

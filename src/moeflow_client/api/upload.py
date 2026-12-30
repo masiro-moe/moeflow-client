@@ -8,6 +8,7 @@
 | POST | `/upload/sessions` | 建上传会话（幂等：同一项目重复 POST 返回同一会话）|
 | GET  | `/upload/sessions` | 全部会话（概览）|
 | GET  | `/upload/sessions/{upid}` | 进度（stage / 逐项状态 / 百分比 / last_error）|
+| GET  | `/upload/sessions/{upid}/rollback-availability` | R32：当前是否可回滚（状态 / 10 分钟窗口 / 本地改动 / 服务端准入 + dry-run）|
 | POST | `/upload/sessions/{upid}:start` | 开始或**续跑**（幂等；已在跑则 no-op）|
 | POST | `/upload/sessions/{upid}:rollback` | 预演（默认）或执行回滚，成功后本地解绑 |
 | GET  | `/upload/projects/{pid}/upload` | 某项目当前的上传会话 |
@@ -97,6 +98,18 @@ def list_sessions(manager: UploadManager = Depends(get_upload_manager)) -> dict[
 @router.get("/sessions/{upid}")
 def get_session(upid: str, manager: UploadManager = Depends(get_upload_manager)) -> dict[str, Any]:
     return manager.status(upid)
+
+
+@router.get("/sessions/{upid}/rollback-availability")
+def rollback_availability(
+    upid: str, manager: UploadManager = Depends(get_upload_manager)
+) -> dict[str, Any]:
+    """R32：回滚按钮能否显示 —— 仅上传成功后短窗口、本地无改动、服务端准入/dry-run 通过。
+
+    返回 `{available, reasons, blockers, expires_in, deadline, ...}`；不可用/检查失败一律
+    `available=false`（前端据此隐藏按钮，而不是 disabled）。
+    """
+    return manager.rollback_availability(upid)
 
 
 @router.post("/sessions/{upid}:start")

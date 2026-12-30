@@ -1,9 +1,10 @@
-"""R31：生成式修图模型算力设置（设备 / CPU 线程）+ 会话构建回退 + API。
+"""R31/R32：生成式修图模型算力设置（设备 / CPU 线程）+ 会话构建回退 + API。
 
 覆盖：
 * 设置存储（默认 / 落盘 / 坏文件恢复 / 宽松夹取）、PUT 校验错误码；
-* DirectML 实测结论（当前 ORT 的 DML 不能运行 LaMa）：auto 默认走 CPU，dml 选项不可用，
-  显式保存 dml / env 解锁 / 运行期失败都安全回退 CPU，不阻断生成；
+* R32 DirectML：FFC 的 5 维 MatMul 是根因；兼容模型 lama-manga_fp16_dml.onnx 可用时
+  auto 默认走 DML + CPU 兜底；provider/兼容模型缺失或不兼容时 auto 走 CPU；显式 dml /
+  env 解锁 / 运行期失败都安全回退 CPU，不阻断生成；
 * CPU 线程数传入 ORT SessionOptions；会话缓存按设备/线程/模型区分，设置保存后清空；
 * GET/PUT `/local/v1/export-browser/whiten/generative/settings` 与生成响应的 compute 字段。
 
@@ -160,6 +161,19 @@ def _write_settings(data_dir: Path, payload: Any) -> Path:
     return path
 
 
+def _write_models(root: Path, *, base: bool = True, dml: bool = True) -> tuple[Path, Path]:
+    """在 root/models/lama-manga 下写假模型（只用于路径/发现逻辑，不加载）。"""
+    model_dir = root / "models" / "lama-manga"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    base_path = model_dir / whiten_generative.MODEL_FILENAME
+    dml_path = model_dir / whiten_generative.MODEL_DML_FILENAME
+    if base:
+        base_path.write_bytes(b"fake-base-model")
+    if dml:
+        dml_path.write_bytes(b"fake-dml-model")
+    return base_path, dml_path
+
+
 def _gen_image(path: Path) -> str:
     """白页 + 高置信黑色字形块（供 generate_targets 跑一个真实 512 窗口）。"""
     img = Image.new("RGB", (600, 500), (255, 255, 255))
@@ -222,9 +236,25 @@ def test_validate_update_codes_ranges_and_availability(monkeypatch):
         {"cpu_threads": None}, {"device": "cpu", "cpu_threads": 4}, providers=["CPUExecutionProvider"], cpu_count_value=cores
     ) == {"device": "cpu", "cpu_threads": None}
 
+    # CPU-only：dml 不可用
     with pytest.raises(gs.GenerativeSettingsError) as exc:
-        gs.validate_update({"device": "dml"}, current, providers=["DmlExecutionProvider", "CPUExecutionProvider"], cpu_count_value=cores)
+        gs.validate_update({"device": "dml"}, current, providers=["CPUExecutionProvider"], cpu_count_value=cores)
     assert exc.value.code == "GENERATIVE_DEVICE_UNAVAILABLE"
+    # R32：DML provider + 兼容模型（默认可用）→ 可选
+    assert gs.validate_update(
+        {"device": "dml"}, current, providers=["DmlExecutionProvider", "CPUExecutionProvider"], cpu_count_value=cores
+    )["device"] == "dml"
+    # 兼容模型缺失 → 422（即使 provider 存在）
+    with pytest.raises(gs.GenerativeSettingsError) as exc:
+        gs.validate_update(
+            {"device": "dml"},
+            current,
+            providers=["DmlExecutionProvider", "CPUExecutionProvider"],
+            cpu_count_value=cores,
+            dml_model_available=False,
+        )
+    assert exc.value.code == "GENERATIVE_DEVICE_UNAVAILABLE"
+    assert whiten_generative.MODEL_DML_FILENAME in exc.value.message
 
     for bad in ("npu", "cuda", "GPU", None, 3, ""):
         with pytest.raises(gs.GenerativeSettingsError) as exc:
@@ -235,12 +265,13 @@ def test_validate_update_codes_ranges_and_availability(monkeypatch):
             gs.validate_update({"cpu_threads": bad}, current, providers=["CPUExecutionProvider"], cpu_count_value=cores)
         assert exc.value.code == "GENERATIVE_SETTINGS_INVALID", bad
 
-    # DML 实测兼容时（或 env 解锁时）才可选；env 解锁不改变 compatible 实测值
-    monkeypatch.setattr(gs, "DML_LAMA_COMPATIBLE", True)
-    assert gs.validate_update(
-        {"device": "dml"}, current, providers=["DmlExecutionProvider", "CPUExecutionProvider"], cpu_count_value=cores
-    )["device"] == "dml"
+    # 兼容性实测为 False 时：默认 422；env 解锁可选，且不改变 compatible 实测值
     monkeypatch.setattr(gs, "DML_LAMA_COMPATIBLE", False)
+    with pytest.raises(gs.GenerativeSettingsError) as exc:
+        gs.validate_update(
+            {"device": "dml"}, current, providers=["DmlExecutionProvider", "CPUExecutionProvider"], cpu_count_value=cores
+        )
+    assert exc.value.code == "GENERATIVE_DEVICE_UNAVAILABLE"
     monkeypatch.setenv(gs.ENV_ALLOW_DML, "1")
     info = gs.dml_status(["DmlExecutionProvider", "CPUExecutionProvider"])
     assert info["available"] is True and info["compatible"] is False and info["source"] == "env"
@@ -249,31 +280,51 @@ def test_validate_update_codes_ranges_and_availability(monkeypatch):
     )["device"] == "dml"
 
 
-def test_device_options_and_plan_auto_defaults_to_cpu_when_dml_incompatible():
+def test_device_options_and_plan_default_to_dml_when_available_and_fallback_when_incompatible():
     providers = ["DmlExecutionProvider", "CPUExecutionProvider"]
     default_plan = gs.resolve_plan(gs.DEFAULT_SETTINGS, providers, cpu_count_value=8)
     assert default_plan["requested_device"] == "auto"
-    assert default_plan["effective_device"] == "cpu"  # 实测 DML 不兼容 → auto 走 CPU
-    assert default_plan["providers"] == ["CPUExecutionProvider"]
+    assert default_plan["effective_device"] == "dml"  # R32：DML + 兼容模型 → auto 优先 GPU
+    assert default_plan["providers"] == ["DmlExecutionProvider", "CPUExecutionProvider"]
     assert default_plan["threads"] is None
     assert "DirectML" in default_plan["effective_reason"]
 
     opts = gs.device_options(providers)
     assert [o["id"] for o in opts] == ["auto", "cpu", "dml"]
-    assert opts[0]["available"] is True and "CPU" in opts[0]["label"]
+    assert opts[0]["available"] is True and "GPU" in opts[0]["label"]
     assert opts[1]["available"] is True
-    assert opts[2]["available"] is False and "DirectML" in opts[2]["reason"]
+    assert opts[2]["available"] is True
 
-    # 显式 dml 保存值 → 生效 CPU + fallback_reason（不崩、不阻断）
+    # 显式 dml 保存值 → 生效 DML（CPU 兜底）
     dml_plan = gs.resolve_plan({"device": "dml", "cpu_threads": 3}, providers, cpu_count_value=8)
+    assert dml_plan["requested_device"] == "dml" and dml_plan["effective_device"] == "dml"
+    assert dml_plan["providers"] == ["DmlExecutionProvider", "CPUExecutionProvider"]
+    assert dml_plan["fallback_reason"] is None
+    assert dml_plan["threads"] == 3
+
+    # 实测不兼容（如未来回退 DML_LAMA_COMPATIBLE=False）→ auto CPU、dml 不可用、显式 dml 回退
+    incompatible = gs.dml_status(providers, compatible=False)
+    assert incompatible["available"] is False and incompatible["source"] == "incompatible"
+    fallback_plan = gs.resolve_plan({"device": "auto"}, providers, dml=incompatible, cpu_count_value=8)
+    assert fallback_plan["effective_device"] == "cpu"
+    assert fallback_plan["providers"] == ["CPUExecutionProvider"]
+    dml_plan = gs.resolve_plan({"device": "dml", "cpu_threads": 3}, providers, dml=incompatible, cpu_count_value=8)
     assert dml_plan["requested_device"] == "dml" and dml_plan["effective_device"] == "cpu"
     assert dml_plan["providers"] == ["CPUExecutionProvider"]
     assert dml_plan["fallback_reason"] and "DirectML" in dml_plan["fallback_reason"]
     assert dml_plan["threads"] == 3
 
+    # 兼容模型缺失 → auto CPU，dml 不可用且原因带文件名
+    missing = gs.dml_status(providers, model_available=False)
+    assert missing["available"] is False and missing["source"] == "model_missing"
+    assert whiten_generative.MODEL_DML_FILENAME in missing["reason"]
+    missing_plan = gs.resolve_plan({"device": "auto"}, providers, dml=missing, cpu_count_value=8)
+    assert missing_plan["effective_device"] == "cpu"
+    assert gs.device_options(providers, dml=missing)[2]["available"] is False
+
     # CPU-only 机器：dml 不可用原因是缺 provider
     assert "DmlExecutionProvider" in gs.dml_status(["CPUExecutionProvider"])["reason"]
-    # 实测兼容（或 env 解锁）时 auto 才优先 DML，且链末尾 CPU 兜底
+    # 实测兼容（或 env 解锁）时 auto 优先 DML，且链末尾 CPU 兜底
     plan = gs.resolve_plan({"device": "auto"}, providers, dml=gs.dml_status(providers, compatible=True), cpu_count_value=8)
     assert plan["effective_device"] == "dml"
     assert plan["providers"] == ["DmlExecutionProvider", "CPUExecutionProvider"]
@@ -291,22 +342,68 @@ def test_resolve_threads_bounds():
 # ===========================================================================
 # 2. 会话构建：CPU 线程 / 缓存 / DML 回退
 # ===========================================================================
-def test_auto_default_builds_cpu_only_session_and_ignores_dml_provider(tmp_path: Path, monkeypatch):
+def test_auto_default_uses_dml_session_with_compat_model(tmp_path: Path, monkeypatch):
+    """R32：auto + DML provider + 兼容模型 → 用 dml 变体建 DML 会话（CPU 兜底）。"""
     fake = install_fake_ort(monkeypatch, ["DmlExecutionProvider", "CPUExecutionProvider"])
-    model = tmp_path / "fake-lama.onnx"
-    model.write_bytes(b"fake")
+    monkeypatch.delenv(whiten_generative.ENV_MODEL, raising=False)
+    client_root = tmp_path / "client"
+    monkeypatch.setattr(whiten_generative, "_client_root", lambda: client_root)
+    base, dml = _write_models(client_root)
+    data_dir = tmp_path / "data"
 
-    bundle = whiten_generative._get_session(model, data_dir=tmp_path)
+    assert whiten_generative.dml_model_available(data_dir) is True
+    info = whiten_generative.model_info(data_dir)
+    assert info["available"] is True and info["dml_available"] is True
+    assert info["file"] == whiten_generative.MODEL_FILENAME
+    assert info["dml"]["file"] == whiten_generative.MODEL_DML_FILENAME
+    assert info["dml"]["available"] is True and info["dml"]["transform"]
+    assert info["dml"]["size"] == dml.stat().st_size and len(info["dml"]["sha256"]) == 64
+
+    bundle = whiten_generative._get_session(base, data_dir=data_dir)
+    meta = bundle["meta"]
+    assert meta["requested_device"] == "auto"
+    assert meta["effective_device"] == "dml"
+    assert meta["session_providers"] == ["DmlExecutionProvider", "CPUExecutionProvider"]
+    assert meta["fallback_reason"] is None
+    assert Path(meta["model_path"]) == dml.resolve()
+    assert meta["model_variant"] == "dml"
+    assert fake.attempts == [["DmlExecutionProvider", "CPUExecutionProvider"]]
+    assert Path(fake.sessions[0]["path"]) == dml.resolve()
+    assert fake.sessions[0]["threads"] == 0  # auto：不设置 intra_op_num_threads
+    assert whiten_generative.session_state()["effective_device"] == "dml"
+
+    summary = whiten_generative.compute_summary(data_dir)
+    assert summary["loaded"] is True and summary["effective_device"] == "dml"
+    assert Path(summary["model_path"]) == dml.resolve()
+
+
+def test_auto_falls_back_to_cpu_when_dml_compat_model_missing(tmp_path: Path, monkeypatch):
+    """兼容模型缺失：auto 直接用 CPU（不尝试 DML、不打印回退错误）。"""
+    fake = install_fake_ort(monkeypatch, ["DmlExecutionProvider", "CPUExecutionProvider"])
+    monkeypatch.delenv(whiten_generative.ENV_MODEL, raising=False)
+    client_root = tmp_path / "client"
+    monkeypatch.setattr(whiten_generative, "_client_root", lambda: client_root)
+    base, _ = _write_models(client_root, base=True, dml=False)
+    data_dir = tmp_path / "data"
+
+    plan = whiten_generative.runtime_plan(data_dir)
+    assert plan["effective_device"] == "cpu"
+    assert plan["dml"]["available"] is False and plan["dml"]["source"] == "model_missing"
+    assert whiten_generative.MODEL_DML_FILENAME in plan["effective_reason"]
+
+    bundle = whiten_generative._get_session(base, data_dir=data_dir)
     meta = bundle["meta"]
     assert meta["requested_device"] == "auto"
     assert meta["effective_device"] == "cpu"
     assert meta["session_providers"] == ["CPUExecutionProvider"]
     assert meta["fallback_reason"] is None
-    assert fake.attempts == [["CPUExecutionProvider"]]  # 不尝试 DML，避免每次生成都触发失败/回退日志
-    assert fake.sessions[0]["threads"] == 0  # auto：不设置 intra_op_num_threads
+    assert Path(meta["model_path"]) == base.resolve()
+    assert meta["model_variant"] == "cpu"
+    assert fake.attempts == [["CPUExecutionProvider"]]
+    assert fake.sessions[0]["threads"] == 0
     assert whiten_generative.session_state()["effective_device"] == "cpu"
 
-    summary = whiten_generative.compute_summary(tmp_path)
+    summary = whiten_generative.compute_summary(data_dir)
     assert summary["loaded"] is True and summary["effective_device"] == "cpu"
 
 
@@ -353,6 +450,7 @@ def test_explicit_dml_init_failure_falls_back_to_cpu_and_records_reason(tmp_path
     monkeypatch.setattr(gs, "DML_LAMA_COMPATIBLE", True)
     model = tmp_path / "fake-lama.onnx"
     model.write_bytes(b"fake")
+    monkeypatch.setenv(whiten_generative.ENV_MODEL, str(model))
     gs.GenerativeSettingsStore(tmp_path).set({"device": "dml", "cpu_threads": 2})
 
     bundle = whiten_generative._get_session(model, data_dir=tmp_path)
@@ -390,6 +488,7 @@ def test_dml_silent_cpu_fallback_is_detected(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(gs, "DML_LAMA_COMPATIBLE", True)
     model = tmp_path / "fake-lama.onnx"
     model.write_bytes(b"fake")
+    monkeypatch.setenv(whiten_generative.ENV_MODEL, str(model))
     gs.GenerativeSettingsStore(tmp_path).set({"device": "dml"})
 
     bundle = whiten_generative._get_session(model, data_dir=tmp_path)
@@ -458,12 +557,17 @@ def test_runtime_dml_failure_retries_on_cpu_generation(tmp_path: Path, monkeypat
 # ===========================================================================
 # 3. API：GET/PUT 设置 + 持久化 + 回退 + 健康信息
 # ===========================================================================
-def test_api_get_settings_defaults_shape(api: Asgi, app, monkeypatch):
+def test_api_get_settings_defaults_shape(api: Asgi, app, monkeypatch, tmp_path: Path):
     monkeypatch.setattr(
         gs,
         "available_providers",
         lambda: ["DmlExecutionProvider", "CPUExecutionProvider"],
     )
+    # Public repo does not ship model weights: make the R32 DML-compatible model
+    # discoverable with lightweight placeholder files (the API only checks paths/metadata).
+    client_root = tmp_path / "client"
+    _write_models(client_root, base=True, dml=True)
+    monkeypatch.setattr(whiten_generative, "_client_root", lambda: client_root)
     res = api.get("/export-browser/whiten/generative/settings")
     assert res.status_code == 200, res.text
     d = res.json()
@@ -472,23 +576,30 @@ def test_api_get_settings_defaults_shape(api: Asgi, app, monkeypatch):
     assert d["defaults"] == {"device": "auto", "cpu_threads": None}
     assert d["cpu_count"] >= 1
     assert d["providers"] == ["DmlExecutionProvider", "CPUExecutionProvider"]
-    assert d["provider_chain"] == ["CPUExecutionProvider"]
-    assert d["effective_device"] == "cpu"
-    assert d["planned_device"] == "cpu"
+    assert d["provider_chain"] == ["DmlExecutionProvider", "CPUExecutionProvider"]
+    assert d["effective_device"] == "dml"
+    assert d["planned_device"] == "dml"
     assert d["fallback_reason"] is None
     assert d["applied"] is None
     assert d["concurrency"] == 1 and "串行" in d["concurrency_note"]
-    # DirectML 实测不兼容：provider 在，但选项不可用且说明原因
+    # R32：DirectML provider + 兼容模型都在 → 可用（CPU 兜底）
     assert d["dml"]["provider_available"] is True
-    assert d["dml"]["compatible"] is False
-    assert d["dml"]["available"] is False
-    assert d["dml"]["tested"] is True and d["dml"]["reason"]
+    assert d["dml"]["compatible"] is True
+    assert d["dml"]["available"] is True
+    assert d["dml"]["tested"] is True and d["dml"]["source"] == "measured"
+    assert d["dml"]["model_available"] is True
+    assert d["dml"]["model_file"] == whiten_generative.MODEL_DML_FILENAME
+    assert "5 维 MatMul" in d["dml"]["evidence"]
     options = {o["id"]: o for o in d["device_options"]}
     assert list(options) == ["auto", "cpu", "dml"]
-    assert options["auto"]["available"] is True and "CPU" in options["auto"]["label"]
-    assert options["dml"]["available"] is False and options["dml"]["reason"]
+    assert options["auto"]["available"] is True and "GPU" in options["auto"]["label"]
+    assert options["dml"]["available"] is True
     assert d["model"]["id"] == "lama-manga-fp16"
     assert d["model"]["runtime_version"]
+    assert d["model"]["file"] == whiten_generative.MODEL_FILENAME
+    assert d["model"]["dml"]["file"] == whiten_generative.MODEL_DML_FILENAME
+    assert d["model"]["dml"]["available"] is True
+    assert d["model"]["dml"]["sha256"]
 
 
 def test_api_put_persist_validate_and_clear_session(api: Asgi, app, monkeypatch):
@@ -548,14 +659,17 @@ def test_api_put_persist_validate_and_clear_session(api: Asgi, app, monkeypatch)
     assert d3["settings"] == {"device": "auto", "cpu_threads": None}
 
 
-def test_api_saved_dml_setting_falls_back_to_cpu_in_bundle(api: Asgi, app, monkeypatch):
-    if not whiten_generative.model_info()["ready"]:
-        pytest.skip("LaMa-Manga 模型或 onnxruntime 不可用")
+def test_api_saved_dml_setting_is_effective_and_falls_back_when_compat_model_missing(
+    api: Asgi, app, monkeypatch, tmp_path: Path
+):
     monkeypatch.setattr(
         gs,
         "available_providers",
         lambda: ["DmlExecutionProvider", "CPUExecutionProvider"],
     )
+    client_root = tmp_path / "client"
+    base, dml_model = _write_models(client_root, base=True, dml=True)
+    monkeypatch.setattr(whiten_generative, "_client_root", lambda: client_root)
     _write_settings(
         app.state.settings.data_dir,
         {"version": gs.GENERATIVE_SETTINGS_VERSION, "device": "dml", "cpu_threads": 2},
@@ -563,26 +677,59 @@ def test_api_saved_dml_setting_falls_back_to_cpu_in_bundle(api: Asgi, app, monke
     res = api.get("/export-browser/whiten/generative/settings")
     assert res.status_code == 200, res.text
     d = res.json()
-    # 保存的 DML 偏好保留，但生效 CPU 且明确给出回退原因
+    # R32：DML provider + 兼容模型可用 → 保存的 dml 生效
+    assert d["settings"] == {"device": "dml", "cpu_threads": 2}
+    assert d["effective_device"] == "dml"
+    assert d["planned_device"] == "dml"
+    assert d["fallback_reason"] is None
+    assert d["provider_chain"] == ["DmlExecutionProvider", "CPUExecutionProvider"]
+    assert d["dml"]["available"] is True
+    assert d["model"]["ready"] is True and d["model"]["dml"]["available"] is True
+
+    # 兼容模型缺失：偏好保留，但生效 CPU 且明确给出回退原因
+    dml_model.unlink()
+    res = api.get("/export-browser/whiten/generative/settings")
+    assert res.status_code == 200, res.text
+    d = res.json()
     assert d["settings"] == {"device": "dml", "cpu_threads": 2}
     assert d["effective_device"] == "cpu"
     assert d["planned_device"] == "cpu"
-    assert d["fallback_reason"] and "DirectML" in d["fallback_reason"]
+    assert d["fallback_reason"] and whiten_generative.MODEL_DML_FILENAME in d["fallback_reason"]
     assert d["provider_chain"] == ["CPUExecutionProvider"]
-    assert d["dml"]["available"] is False
+    assert d["dml"]["available"] is False and d["dml"]["source"] == "model_missing"
     assert d["model"]["ready"] is True
+    assert d["model"]["dml"]["available"] is False
+    assert base.is_file()
 
 
-def test_api_put_dml_allowed_only_when_compatible_or_env(api: Asgi, app, monkeypatch):
+def test_api_put_dml_allowed_when_available_env_unlocks_incompatible_and_missing_model_rejected(
+    api: Asgi, app, monkeypatch, tmp_path: Path
+):
     monkeypatch.setattr(
         gs,
         "available_providers",
         lambda: ["DmlExecutionProvider", "CPUExecutionProvider"],
     )
-    # 实测不兼容 → 422
+    client_root = tmp_path / "client"
+    _base, dml_model = _write_models(client_root, base=True, dml=True)
+    monkeypatch.setattr(whiten_generative, "_client_root", lambda: client_root)
+
+    # R32：兼容模型可用 → dml 可选，计划优先 DML + CPU 兜底
+    res = api.put("/export-browser/whiten/generative/settings", json={"device": "dml"})
+    assert res.status_code == 200, res.text
+    d = res.json()
+    assert d["settings"]["device"] == "dml"
+    assert d["dml"]["available"] is True and d["dml"]["source"] == "measured"
+    assert d["effective_device"] == "dml"
+    assert d["provider_chain"] == ["DmlExecutionProvider", "CPUExecutionProvider"]
+    opts = {o["id"]: o for o in d["device_options"]}
+    assert opts["auto"]["label"] == "自动选择（默认，GPU 优先）"
+    assert opts["dml"]["available"] is True
+
+    # 实测不兼容时：默认 422；env 解锁（试验 DirectML）→ 200，source=env
+    monkeypatch.setattr(gs, "DML_LAMA_COMPATIBLE", False)
     res = api.put("/export-browser/whiten/generative/settings", json={"device": "dml"})
     assert res.status_code == 422 and res.json()["code"] == "GENERATIVE_DEVICE_UNAVAILABLE"
-    # env 解锁（试验 DirectML）→ 可选，计划优先 DML + CPU 兜底
     monkeypatch.setenv(gs.ENV_ALLOW_DML, "1")
     res = api.put("/export-browser/whiten/generative/settings", json={"device": "dml"})
     assert res.status_code == 200, res.text
@@ -591,6 +738,11 @@ def test_api_put_dml_allowed_only_when_compatible_or_env(api: Asgi, app, monkeyp
     assert d["dml"]["available"] is True and d["dml"]["source"] == "env"
     assert d["effective_device"] == "dml"
     assert d["provider_chain"] == ["DmlExecutionProvider", "CPUExecutionProvider"]
-    opts = {o["id"]: o for o in d["device_options"]}
-    assert opts["auto"]["label"] == "自动选择（默认，GPU 优先）"
-    assert opts["dml"]["available"] is True
+
+    # 兼容模型缺失（即使 provider 在、env 允许）→ 422
+    monkeypatch.setattr(gs, "DML_LAMA_COMPATIBLE", True)
+    monkeypatch.delenv(gs.ENV_ALLOW_DML, raising=False)
+    dml_model.unlink()
+    res = api.put("/export-browser/whiten/generative/settings", json={"device": "dml"})
+    assert res.status_code == 422 and res.json()["code"] == "GENERATIVE_DEVICE_UNAVAILABLE"
+    assert whiten_generative.MODEL_DML_FILENAME in res.json()["message"]

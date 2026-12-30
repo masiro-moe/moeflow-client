@@ -75,6 +75,27 @@ def test_ui_redirects_and_serves_index(api: Asgi):
     assert 'href="/ui/static/' in html
 
 
+def test_ui_html_documents_disable_referrer(api: Asgi):
+    """客户端 WebView 文档禁止发 Referer（否则线上 Cloudflare 热链保护 403）。
+
+    只影响本地托管的 HTML 文档；线上网页版（mf.masiro.me）的响应头由 nginx 决定，
+    不经过本应用，因此网页版零变化。`/storage` 反代另有 Referer/Origin 剥离兜底。
+    """
+    for path in ("/ui/", "/ui/index.html", "/ui/projects/abc", "/"):
+        res = api.get(path)
+        assert res.status_code == 200, path
+        assert res.headers["content-type"].startswith("text/html"), path
+        assert res.headers.get("referrer-policy") == "no-referrer", path
+        assert res.headers.get("cache-control") == "no-store", path
+
+    # 非 HTML 静态资源不需要（也不应被误加上）文档级 Referrer-Policy
+    html = api.get("/ui/").text
+    asset = _REF_RE.search(html).group(1)
+    asset_res = api.get(asset)
+    assert asset_res.status_code == 200
+    assert "referrer-policy" not in {k.lower() for k in asset_res.headers}
+
+
 def test_all_referenced_build_assets_are_served(api: Asgi):
     html = api.get("/ui/").text
     refs = sorted(set(_REF_RE.findall(html)))
