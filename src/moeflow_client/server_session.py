@@ -2,7 +2,7 @@
 
 用户原话：「评估客户端 登录、上传及同步项目的方案。并制作初版。」
 
-设计要点：
+设计要点（详见 `moeflow-refactor/15-client/客户端登录上传同步-方案.md`）：
 
 * **登录复用网页同一套认证**：`POST /v1/captchas` → `POST /v1/user/token`
   （email + password + captcha_info + captcha）→ `GET /v1/user/info`。

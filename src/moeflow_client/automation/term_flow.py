@@ -1,6 +1,6 @@
 """术语库 LLM 流程（task-48）：选项规范化、run 级术语表、渲染、抽取校验、候选落库与自动审核。
 
-设计依据与补充：
+设计依据：`_ebook_import_shots/REPORT-term-library-design.md` §5 / §7.4；用户 12:17 补充：
 * ``review_mode="auto"``：LLM 摘录 → 校验/合并 → ``ingest_llm_terms`` → 自动 ``auto_accept_pending``
   （已审核 / locked / 人工条目冲突不覆盖，只记冲突）→ 本 run 后续页与后续 run 直接使用；
 * ``review_mode="manual"``：摘录只进候选箱；本 run 只使用已审核术语（+ 可选的历史待审候选），

@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import io
 import json
-import os
 import socket
 import zipfile
 from pathlib import Path
@@ -29,7 +28,7 @@ V1 = "/local/v1"
 MISSING_PID = "p_01MAW86M6X7YARNJF3X0JDWN3R"
 MISSING_FID = "f_01MAW86M6X7YARNJF3X0JDWN3R"
 #: R25：Round25 涂白 POC 合成网点/半透明素材目录（不存在时相关测试 skip）
-TONE_SYNTH = Path(os.environ.get("MOEFLOW_WHITEN_TONE_SYNTH_DIR", str(Path(__file__).resolve().parent / "fixtures" / "whiten_edge_eval" / "synthetic")))
+TONE_SYNTH = Path(r"C:\msr\_ui_simplify\whiten_edge_eval\synthetic")
 #: POC 探针使用的框 ROI（气泡内部；720×520 合成页）
 TONE_ROI = [112 / 720, 160 / 520, 608 / 720, 160 / 520, 608 / 720, 360 / 520, 112 / 720, 360 / 520]
 

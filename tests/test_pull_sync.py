@@ -104,7 +104,9 @@ def _setup(tmp_path: Path):
     j = {"version": 1, "upid": "up_x", "pid": pid, "state": "succeeded", "stage": "sealed", "dest": {"team_id": "t1", "project_set_id": "ps1", "name": "线上项目", "source_language": "ja", "target_languages": ["zh-CN"]}, "server": {"project_id": "srvp", "sealed": True, "target_ids": {"zh-CN": "ot1"}}}
     js.save(j, now_ms=1700000000000)
     remote = FakeRemote()
-    mgr = PullSyncManager(db=db, data_dir=str(tmp_path), server=__import__("moeflow_client.config", fromlist=["ServerConfig"]).ServerConfig(url="http://mock", token="t", api_prefix=""), fetch=remote.fetch)
+    # 本文件聚焦 LWW/cursor/完结态等全量语义：关闭「自动全量最小间隔」以便连续 pull 立即全量；
+    # 降频节奏（TTL/最小间隔/镜像策略）在 test_pull_sync_probe.py 与 test_sync_p0_r37.py 覆盖。
+    mgr = PullSyncManager(db=db, data_dir=str(tmp_path), server=__import__("moeflow_client.config", fromlist=["ServerConfig"]).ServerConfig(url="http://mock", token="t", api_prefix=""), fetch=remote.fetch, min_full_interval_ms=0)
     return db, pid, remote, mgr
 
 

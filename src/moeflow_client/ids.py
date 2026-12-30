@@ -1,6 +1,6 @@
 """本地 ID 体系：`<前缀>_<ULID>`。
 
-ID 约定：
+依据 `moeflow-refactor/13-desktop/离线工作区与上传同步.md` §2.7：
 
 * **刻意不用 24 位 hex（ObjectId 形态）**。服务端 `object_id` 校验器看到 `p_01H…`
   会立刻 400；如果本地 ID 也是 24 位 hex，"把 lid 当 sid 发出去"会变成静默写到

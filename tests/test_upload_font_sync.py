@@ -364,19 +364,19 @@ def test_full_upload_syncs_fonts_settings_scheme_typeset_and_manifest(api: Asgi,
     assert font_requests, "应该发过字体相关请求"
     for req in font_requests:
         text = req.content.decode("utf-8", "ignore")
-        assert "font_directory" not in text and "user-fonts" not in text
+        assert "font_directory" not in text and "epub素材" not in text
         assert '"path"' not in text and '"file"' not in text and '"content"' not in text
-        assert "user-fonts" not in text and "data:font" not in text
+        assert "C:\\\\msr" not in text and "data:font" not in text
         # 也没有把本地 fi_ id 当字体引用发上去（已改写为服务端 id）
         assert '"font_id": "fi_' not in text
 
 
 def test_local_font_directory_meta_is_never_synced(api: Asgi, app, fake: FakeMoeFlowServer):
-    app.state.db.set_meta("font_directory_v2", '{"original": "D:\\\\user-fonts\\\\sample"}')
+    app.state.db.set_meta("font_directory_v2", '{"original": "C:\\\\msr\\\\epub素材\\\\font"}')
     pid = make_project(api)
     upload(api, pid)
     for req in fake.requests:
-        assert b"font_directory" not in req.content and b"user-fonts" not in req.content
+        assert b"font_directory" not in req.content and b"epub" not in req.content
 
 
 # ---------------------------------------------------------------------------

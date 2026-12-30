@@ -61,7 +61,7 @@ from ..ids import (
     PREFIX_TYPESET_FONT,
     new_id,
 )
-from ..upload.online_workspace import OnlineHttpError, OnlineProvider
+from ..upload.online_workspace import OnlineHttpError, OnlineProvider, fetch_all_online_pages
 from . import font_sync as fsync
 from .online_finish import finish_online_project, prepare_finish_challenge, prepare_finish_export
 
@@ -254,25 +254,12 @@ def _resolve_target(targets: list[dict[str, Any]], target_id: str | None, target
 
 
 def _all_online_files(provider: OnlineProvider, pid: str, target_id: str | None) -> list[dict[str, Any]]:
-    """分页取项目全部文件（按线上顺序）。limit=1000（线上上限可能 1000/100；按页直到短页）。"""
-    out: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    page_size = 1000
-    for page in range(1, 200):
-        q = f"/v1/projects/{pid}/files?page={page}&limit={page_size}"
-        if target_id:
-            q += f"&target_id={target_id}"
-        batch = _get_json(provider, q)
-        if not isinstance(batch, list) or not batch:
-            break
-        for f in batch:
-            fid = str(f.get("id") or "")
-            if fid and fid not in seen:
-                seen.add(fid)
-                out.append(f)
-        if len(batch) < page_size:
-            break
-    return out
+    """分页取项目全部文件（按线上顺序）。服务端分页上限 100：limit=100 按页翻完（x-pagination-count / 短页 / 去重）。"""
+    return fetch_all_online_pages(
+        provider,
+        f"/v1/projects/{pid}/files",
+        params={"target_id": target_id} if target_id else None,
+    )
 
 
 def _scope_file_ids(provider: OnlineProvider, pid: str, scope: str, file_id: str | None, chapter_id: str | None, targets: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
@@ -587,22 +574,8 @@ def _convert_to_local_impl(db: Database, provider: OnlineProvider, storage: Any,
     try:
         # ---- 文件（含排序/类型/图片） ----
         first_tid = str(targets[0].get("id")) if targets else ""
-        files: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for page in range(1, 200):
-            q = f"/v1/projects/{online_pid}/files?page={page}&limit=1000" + (f"&target_id={first_tid}" if first_tid else "")
-            batch = provider.request_json("GET", q)
-            if isinstance(batch, dict):
-                batch = batch.get("data") if isinstance(batch.get("data"), list) else batch.get("items")
-            if not isinstance(batch, list) or not batch:
-                break
-            for f in batch:
-                fid = str(f.get("id") or "")
-                if fid and fid not in seen:
-                    seen.add(fid)
-                    files.append(f)
-            if len(batch) < 1000:
-                break
+        # 服务端 limit 上限 100：按页取全（旧代码 limit=1000 被截到 100 后按 len<1000 判结束 → 只转前 100 个文件）
+        files: list[dict[str, Any]] = _all_online_files(provider, online_pid, first_tid or None)
         fid_map: dict[str, str] = {}
         file_sha_by_online: dict[str, str] = {}
         for fi, f in enumerate(files):
@@ -988,7 +961,8 @@ def _import_online_fonts(
 
     def _collect_remote_fonts(path: str) -> None:
         for page in range(1, 51):
-            payload = _safe_get(f"{path}?page={page}&limit=200")
+            # 服务端分页上限 100：limit=200 会被截到 100，若响应无 has_more 提示会误判结束 → 用 100。
+            payload = _safe_get(f"{path}?page={page}&limit=100")
             items, has_more = fsync.remote_font_list_items(payload)
             if not items:
                 break
@@ -997,7 +971,7 @@ def _import_online_fonts(
                 if fid:
                     remote_by_id.setdefault(fid, []).append(rec)
                 remote_all.append(rec)
-            if not has_more and len(items) < 200:
+            if not has_more and len(items) < 100:
                 break
 
     _collect_remote_fonts(f"/v1/teams/{online_team_id}/fonts")

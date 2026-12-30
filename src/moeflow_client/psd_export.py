@@ -24,17 +24,17 @@
 
       # 环境变量
       MOEFLOW_PSD_NODE=C:\\...\\node.exe
-      MOEFLOW_PSD_STUDIO_DIR=<repo>\\tools\\psd-studio
+      MOEFLOW_PSD_STUDIO_DIR=C:\\msr\\psd-studio
       MOEFLOW_PSD_TIMEOUT_S=600
 
       # <data_dir>/config.toml
       [psd]
       node = "C:/.../node.exe"
-      studio_dir = "<repo>/tools/psd-studio"
+      studio_dir = "C:/msr/psd-studio"
       timeout_s = 600
 
   自动探测：客户端目录 / 数据目录 / 可执行文件旁的 `psd-studio/`、`vendor/psd-studio/`、
-  `resources/psd-studio/`、`tools/psd-studio/`、客户端同级的 `../psd-studio`；Node 先找 psd-studio / 客户端旁
+  `resources/psd-studio/`、客户端同级的 `../psd-studio`；Node 先找 psd-studio / 客户端旁
   自带的 `node.exe`，再找 PATH 上的 `node.exe`，最后 `shutil.which("node")`（本机 PATH 里
   是 `node.cmd` shim；Python 直接起它也可以，但显式配置仍推荐裸 `node.exe`）。
 * **友好失败**：找不到 Node / psd-studio / 缺 node_modules、CLI 失败、超时、PSD 头不对
@@ -52,7 +52,10 @@
   `manifest.options` 回写实际生效值（含 `optionsFromRequest`）。不传 `options` →
   与 task-231 行为逐项一致。
 * **R26（task-98）导出浏览图层管理**：`whitenExportAll`（默认 true；全部层含隐藏层并保留 hidden）/
-  `whitenGenerativeAuto`（默认 false）；存在 `<data_dir>/cache/export_browser/whiten-state/<pid>/<fid>.json`
+  `whitenGenerativeAuto`（默认 false）；**R38** 新增 `whitenOverlayExportMode` 三态
+  （`all`=全部叠加层但忽略导出浏览隐藏状态、全部按可见写入；`allWithVisibility`=全部写入且隐藏层设为不可见，默认；
+  `visibleOnly`=只导出当前可见层），旧 `whitenExportAll` 保留兼容（true→allWithVisibility，false→visibleOnly）；
+  存在 `<data_dir>/cache/export_browser/whiten-state/<pid>/<fid>.json`
   的页 → 读 state 信封 + `whiten-generative/<pid>/<fid>/manifest.json`，生成 `--whiten-state-map` 计划交给
   psd-studio，按 state.orderByTarget（顶部=最上层）/ 可见性 / 生成式层导出「涂白」组；无 state 的页不变。
 * **R27（task-101）方法层**：有 state 的页还会读取该页最新 **hybrid** 缓存
@@ -236,7 +239,7 @@ def _studio_candidates(data_dir: str | Path | None) -> list[Path]:
                 base / "tools" / "psd-studio",
             ]
         )
-    # 开发/本机布局：客户端与 psd-studio 是兄弟目录
+    # 开发/本机布局：客户端与 psd-studio 是兄弟目录（C:\msr\moeflow-client + C:\msr\psd-studio）
     candidates.append(_CLIENT_ROOT.parent / "psd-studio")
     return _dedupe_paths(candidates)
 
@@ -515,6 +518,9 @@ _EXPORT_OPTION_DEFAULTS: dict[str, Any] = {
     # R26（task-98）：导出全部涂白（默认开；含隐藏层并保留 hidden 状态）/ 只导出当前可见层。
     # 与 autoWhiten 独立：本页有导出浏览 whiten state 时，即使 autoWhiten=false 也复用已生成的 Safe 缓存层。
     "whitenExportAll": True,
+    # R38：导出叠加层三态（all / allWithVisibility / visibleOnly；默认 allWithVisibility）。
+    # 旧 whitenExportAll=true→allWithVisibility、false→visibleOnly；缺新字段时按此推导。
+    "whitenOverlayExportMode": "allWithVisibility",
     # R26：自动处理生成式内容（默认关；实验性）。只影响前端是否自动触发生成式；PSD 导出只读取已生成层。
     "whitenGenerativeAuto": False,
     "noLayerGroup": False,
@@ -524,10 +530,12 @@ _EXPORT_OPTION_DEFAULTS: dict[str, Any] = {
 
 _VALID_DIRECTIONS = ("keep", "horizontal", "vertical")
 _VALID_FONT_MODES = ("replace", "original", "global")
-#: Round23：hybrid = 混合模式（PSD 导出为 2 层涂白：气泡整泡 + 仅文字；复用 hybrid 引擎）
+#: Round23/Round38：hybrid = 混合模式（PSD 导出为逐框独立涂白层：整泡 / 仅文字；复用 hybrid 引擎）
 _VALID_WHITEN_ALGOS = ("bubble", "text", "hybrid")
 _VALID_WHITEN_FILLS = ("bubble", "white")
 _VALID_WHITEN_LAYER_MODES = ("singleGroup", "perBox")
+#: R38：导出叠加层三态（all=忽略导出浏览显隐；allWithVisibility=跟随导出浏览显隐；visibleOnly=只导出可见层）
+_VALID_WHITEN_OVERLAY_EXPORT_MODES = ("all", "allWithVisibility", "visibleOnly")
 #: task-287：允许的字距值（PS tracking 1/1000 em）
 _VALID_TRACKING = (0, 25, -25)
 
@@ -559,6 +567,8 @@ _OPTION_ALIASES = {
     "textureauto": "whitenTextureAuto",
     # R25 追加：autoOutside / whiten_auto_outside（后者经 _option_key 直接命中 canonical）
     "autooutside": "whitenAutoOutside",
+    # R38：overlayExportMode 别名（whitenOverlayExportMode / whiten_overlay_export_mode 直接命中 canonical）
+    "overlayexportmode": "whitenOverlayExportMode",
 }
 
 
@@ -779,8 +789,39 @@ def normalize_psd_export_options(options: Mapping[str, Any] | None) -> dict[str,
     if "whitenAutoOutside" in src:
         out["whitenAutoOutside"] = _options_auto_bool(src["whitenAutoOutside"], "whitenAutoOutside")
     # R26（task-98）：导出浏览图层管理相关导出设置（与 autoWhiten 独立）
+    # R38：三态 whitenOverlayExportMode 优先；缺省时由旧 whitenExportAll 推导（true→allWithVisibility，false→visibleOnly）。
+    # 归一后 whitenExportAll 与三态同步（true = 包含隐藏层；false = 只导出可见层），供旧字段消费者/manifest 使用。
+    legacy_export_all: bool | None = None
     if "whitenExportAll" in src:
-        out["whitenExportAll"] = _options_bool(src["whitenExportAll"], "whitenExportAll")
+        legacy_export_all = _options_bool(src["whitenExportAll"], "whitenExportAll")
+        out["whitenExportAll"] = legacy_export_all
+    if "whitenOverlayExportMode" in src:
+        raw_overlay_mode = str(src["whitenOverlayExportMode"] or "").strip()
+        overlay_mode_key = (
+            raw_overlay_mode.lower().replace("-", "").replace("_", "").replace(" ", "")
+        )
+        overlay_mode_map = {
+            "all": "all",
+            "allwithvisibility": "allWithVisibility",
+            "withvisibility": "allWithVisibility",
+            "allvisible": "allWithVisibility",
+            "visibleonly": "visibleOnly",
+            "visible": "visibleOnly",
+            "onlyvisible": "visibleOnly",
+        }
+        if overlay_mode_key not in overlay_mode_map:
+            raise PsdExportError(
+                f"导出设置 whitenOverlayExportMode 无效：{raw_overlay_mode!r}"
+                f"（可选 {'|'.join(_VALID_WHITEN_OVERLAY_EXPORT_MODES)}）",
+                code="PSD_OPTIONS_INVALID",
+            )
+        overlay_mode = overlay_mode_map[overlay_mode_key]
+        out["whitenOverlayExportMode"] = overlay_mode
+        out["whitenExportAll"] = overlay_mode != "visibleOnly"
+    elif legacy_export_all is not None:
+        out["whitenOverlayExportMode"] = (
+            "allWithVisibility" if legacy_export_all else "visibleOnly"
+        )
     if "whitenGenerativeAuto" in src:
         out["whitenGenerativeAuto"] = _options_bool(
             src["whitenGenerativeAuto"], "whitenGenerativeAuto"
@@ -819,6 +860,8 @@ def build_psd_cli_args(options: Mapping[str, Any] | None) -> list[str]:
     whitenTextureAuto=false（R25；默认 true 与 psd-studio 默认一致，不传参）→`--no-whiten-texture-auto`、
     whitenAutoOutside（R25 追加；默认 None=auto 不传参）：True→`--whiten-auto-outside`、False→`--no-whiten-auto-outside`、
     whitenExportAll=false（R26；默认 true 不传参）→`--no-whiten-export-all`（本页有 whiten state 时生效；无 state 页行为不变）、
+    whitenOverlayExportMode（R38；默认 allWithVisibility 不传参）：all→`--whiten-overlay-export-mode all`、
+    visibleOnly→`--whiten-overlay-export-mode visibleOnly`（同时保留旧 `--no-whiten-export-all` 镜像；allWithVisibility 不传）、
     whitenGenerativeAuto（R26；只记录在 manifest，不传给 psd-studio——生成式由导出浏览/前端触发）、
     noLayerGroup→`--no-layer-group`、
     outputLabelIndex→`--index`。
@@ -828,10 +871,11 @@ def build_psd_cli_args(options: Mapping[str, Any] | None) -> list[str]:
     ⚠️ `rasterText=false` 没有对应 CLI 开关（psd-studio CLI 不支持关闭文字光栅）→ 客户端 PSD
     始终写预渲染 bitmap；该字段只被记录/校验，并在 manifest 里如实写生效值（true）。
 
-    Round23：`whitenAlgorithm=hybrid` 由 psd-studio 走混合引擎并固定输出 2 层涂白
-    （气泡整泡 + 仅文字），处理框内+框外全部目标；Safe-only 的 whitenFill / whitenLayerMode /
-    whitenExperimental / whitenSolidBg / whitenTextureAuto / whitenAutoOutside 等仍按既有规则传参，
-    但 hybrid 引擎不读取它们。
+    Round23/Round38：`whitenAlgorithm=hybrid` 由 psd-studio 走混合引擎，每个接受框输出独立涂白层
+    （整泡 hybrid-b / 仅文字 hybrid-a/n，不跨框合并），处理框内+框外全部目标；`whitenLayerMode` 对 hybrid
+    同样生效（singleGroup=涂白组内按框子组；perBox=框内/框外下每框子组 涂白+文字；多语言/noLayerGroup/
+    whiten state 时回退/固定并 warning）。Safe-only 的 whitenFill / whitenExperimental / whitenSolidBg /
+    whitenTextureAuto / whitenAutoOutside 等仍按既有规则传参，但 hybrid 引擎不读取它们。
     """
     opts = normalize_psd_export_options(options)
     args: list[str] = []
@@ -886,8 +930,13 @@ def build_psd_cli_args(options: Mapping[str, Any] | None) -> list[str]:
             args += ["--whiten-auto-outside"]
         elif opts["whitenAutoOutside"] is False:
             args += ["--no-whiten-auto-outside"]
-    # R26（task-98）：导出全部涂白（默认开 = psd-studio 默认）；仅显式关闭时传 --no-whiten-export-all。
+    # R26/R38：导出叠加层三态（默认 allWithVisibility = psd-studio 默认，不传参）。
+    # all → --whiten-overlay-export-mode all（全部叠加层但忽略隐藏状态，全部按可见写入）；
+    # visibleOnly → --whiten-overlay-export-mode visibleOnly（并保留旧 --no-whiten-export-all 镜像）。
     # 本页存在 whiten state 时 psd-studio 按 state 决定顺序/可见性（含 hidden 层）；无 state 页面行为不变。
+    overlay_export_mode = opts.get("whitenOverlayExportMode", "allWithVisibility")
+    if overlay_export_mode in ("all", "visibleOnly"):
+        args += ["--whiten-overlay-export-mode", overlay_export_mode]
     if not opts["whitenExportAll"]:
         args += ["--no-whiten-export-all"]
     if opts["dialogOverlayTolerance"] != _EXPORT_OPTION_DEFAULTS["dialogOverlayTolerance"]:
@@ -1444,7 +1493,9 @@ def _collect_hybrid_layers(
 ) -> tuple[list[dict[str, Any]], list[str], str]:
     """读取该页最新 hybrid 缓存（按原图 sha256 匹配）→ 计划 hybridLayers。
 
-    - 取 createdAt 最新（同图 sha 一致；缺失 createdAt 时按 manifest mtime）；
+    - 优先同页匹配（projectId/fileId 与本页一致）的缓存；同页有多个时取 createdAt 最新
+      （缺失 createdAt 时按 manifest mtime）；同页无匹配才回退到原图 sha 相同的其它页/无 ID 缓存，
+      并在 warning 中说明（重复原图页不能误选另一页的方法层）；
     - 层 id = `hybrid:<label_key>`，层名 = `#NN 混合模式（整泡/仅文字/仅文字·非气泡）`；
     - 缺缓存 / stale / 层文件缺失只 warning，不失败。
     """
@@ -1520,10 +1571,17 @@ def _collect_hybrid_layers(
                 f"hybrid 层：{page_name} 的 hybrid 缓存原图 sha256 与当前页不一致（stale），已跳过 hybrid 层"
             )
         return layers, warnings, ""
+    # Round38 修复：同页匹配（idsMatch）必须优先于时间；重复原图 sha 时旧排序
+    # (created, mtime, idsMatch, key) 会让较早那页选中另一页的 hybrid 缓存。
     candidates.sort(
-        key=lambda c: (c["created"], c["mtime"], c["idsMatch"], c["key"]), reverse=True
+        key=lambda c: (c["idsMatch"], c["created"], c["mtime"], c["key"]), reverse=True
     )
     chosen = candidates[0]
+    if not chosen["idsMatch"]:
+        warnings.append(
+            f"hybrid 层：{page_name} 没有同页匹配（project/file id）的 hybrid 缓存，"
+            f"已回退选择原图 sha 相同的最新缓存 {chosen['key']}（可能来自其他页；建议重新预计算本页）"
+        )
     entry_dir: Path = chosen["entry"]
     manifest: dict[str, Any] = chosen["manifest"]
     hybrid_key: str = chosen["key"]
@@ -2020,8 +2078,10 @@ def build_psd_export(
                     "autoWhiten 时纯色底涂白 whitenSolidBg=true、网点/半透明框自动修复 whitenTextureAuto=true 默认开启，"
                     "pattern-bubble 整泡白填实验 whitenExperimental 默认关；"
                     "框外自动注记 whitenAutoOutside 默认 auto=由 solidBg||textureAuto 解析；"
-                    "R26 whitenExportAll 默认 true（导出全部已生成涂白层，隐藏层保留 hidden 状态；"
-                    "false 只导出当前可见层），whitenGenerativeAuto 默认 false（仅记录，生成式由导出浏览触发）；"
+                    "R38 whitenOverlayExportMode 默认 allWithVisibility（全部叠加层且隐藏层保留 hidden 状态；"
+                    "all=全部叠加层但忽略导出浏览隐藏状态、全部按可见写入；visibleOnly=只导出当前可见层），"
+                    "旧 whitenExportAll 兼容（true→allWithVisibility、false→visibleOnly）；"
+                    "whitenGenerativeAuto 默认 false（仅记录，生成式由导出浏览触发）；"
                     "存在导出浏览 whiten state 的页按 state.orderByTarget/可见性导出「涂白」组"
                     "（Safe 层 + 最新 hybrid 缓存方法层 + 生成式层），无 state 页行为不变）。"
                     "客户端 psd-studio 始终写文字层预渲染 bitmap（rasterText=false 仅网页版 PSD 生效）。"
@@ -2039,6 +2099,10 @@ def build_psd_export(
             "whitenState": {
                 "enabled": bool(whiten_plan_pages),
                 "exportAll": bool(effective_options.get("whitenExportAll", True)),
+                # R38：导出叠加层三态（all / allWithVisibility / visibleOnly；默认 allWithVisibility）
+                "exportMode": effective_options.get(
+                    "whitenOverlayExportMode", "allWithVisibility"
+                ),
                 "pages": len(whiten_plan_pages),
                 "generativeLayers": whiten_gen_layers_total,
                 # R27（task-101）：hybrid 方法层（按原图 sha256 读最新 whiten-hybrid 缓存）

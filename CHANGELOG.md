@@ -1,6 +1,32 @@
 # Changelog
 
-本项目的显著变更记录。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)；发布说明与逐项许可见 `docs/RELEASE-v0.4.3.md`（历史版本 `docs/RELEASE-v0.4.2.md`、`docs/RELEASE-v0.4.1.md`）与 `THIRD_PARTY_NOTICES.md`。
+本项目的显著变更记录。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)；发布说明与逐项许可见 `docs/RELEASE-v0.4.4.md`（历史版本 `docs/RELEASE-v0.4.3.md`、`docs/RELEASE-v0.4.2.md`、`docs/RELEASE-v0.4.1.md`）与 `THIRD_PARTY_NOTICES.md`。
+
+## [0.4.4] — 2026-12-31
+
+**R34 修复与功能更新版**：字体特殊后缀字重三端同步、线上项目 PSD 导出修复、PSD 逐框结构与叠加层三态、自动化「涂白」与「已选」、同步 P0 修复；客户端版本 0.4.4，前端保持 1.2.1。
+
+### 新增/改进
+- **字体特殊后缀字重（线上前端/线上后端/客户端）**：字体导入按 nameID 17/子族名优先识别 `-KL`/`-DB` 等显式后缀（`B-KL`/`H-KL`/`M-KL`/`L-KL`/`DB-KL` 等），修正 OS/2 阈值错分；字体替换方案原文字体下拉按家族合并并标出可用字重；批量导入保留 `style`、搜索支持特殊后缀；客户端/线上后端补全别名。线上旧记录不自动迁移。
+- **PSD 涂白逐框与两种结构**：hybrid 每个接受框独立成层（整泡/仅文字），不再合并为全局两层；`whitenLayerMode` 对 Safe/hybrid（含导出浏览 whiten-state）生效：独立涂白组按框子组 / 每框同组（涂白 + 文字）。修复重复原图页 hybrid 缓存跨页误选（同页 idsMatch 优先）。
+- **导出叠加层三态**：`whitenOverlayExportMode` = `all` / `allWithVisibility`（默认）/ `visibleOnly`；旧 `whitenExportAll` 自动映射；导出设置面板升级为三选一，hybrid 下图层结构可选择。
+- **自动化「涂白」**：原导出步骤改为「涂白」；可独立开启自动涂白（范围内所有图片生成 Safe + hybrid 两套层）、自动化生成（自动 / 全部；LLM判断灰置占位）、完成后自动导出（PSD 文件夹或压缩包）、完成后打开对应项目导出文件夹。新增本地 `automation_whiten` 批量接口（含异步 job）与 PSD 文件夹展开接口。
+- **自动化「已选」范围**：复用 Ctrl/Shift 多选图片；框选/识别文本/字体/翻译/涂白/生成式按多选执行；在线项目映射本地镜像文件 ID。
+- **同步降载与数据正确性**：只读镜像 typeset 按本地 `slid`+UPSERT 修复 UNIQUE；100 上限分页改为按 `x-pagination-count` 翻完（pull/prepare/online_actions）；只读镜像仅活跃工作区自动轮询；全量 TTL/最小间隔/失败退避/并发去重/熔断；`/sync/status` 增加失败指标，prepare 补齐 typeset-fonts。
+
+### 修复
+- **客户端导出线上项目 PSD**：不再向线上发送线上不支持的 `type=3`；在线项目统一用本地镜像项目 ID 调本地 PSD 导出并投递工作区；`ExportModal` 在线 PSD 同步修复；错误信封解析不再显示 `[object Object]`。
+- 修复在线项目按章节 PSD 导出映射、在线/本地 PSD 导出设置透传（当前导出设置与目标语言）。
+- 修复同步 `UNIQUE constraint failed: typeset_font.slid, typeset_font.target_language`、文件列表 >100 截断、只读镜像后台全量过频与失败重试风暴。
+
+### 已知限制
+- 自动化「已选」不裁剪 PSD 自动导出内容；生成式「LLM判断」仅灰置占位。
+- 本版未包含无独显 GPU 自动回退、在线团队/项目集/在线项目列表分页/搜索/性能优化、同步增量协议与 `/api` 直写 self-write 抑制；后续版本继续。
+
+### 发布
+- 新建 GitHub Release `v0.4.4`（保留 v0.4.2 / v0.4.3 Release 不变）。主资产：`MoeFlow-R15-win-x64-nomodels.zip`（231,418,241 B；SHA-256 `4500e8e12a33d72a089b75b96a038db78a6b0c36b5c8de8b516aef2641fc66ed`），完整去模型客户端（10,085 个文件 / 641,822,060 B），含最终 R34 前端与逐框结构/三态 psd-studio。
+- 覆盖补丁：`MoeFlow-R15-patch-r34-v0.4.4.zip`（1,717,926 B；SHA-256 `34cc813f2c8d6d2499b59889a0add95afd898f2dc16192cafee695009f6c7624`），适用于 v0.4.3 完整客户端（去模型已验证）；33 个覆盖文件，含 app 源码/相关 `.pyc`、最终前端资源、psd-studio 运行时 3 文件、说明。不含 runtime/models/data/模型权重；解压覆盖即可升级。v0.4.2 及更早请直接使用完整包。
+- 含模型完整客户端仍只通过正式分发渠道提供；本轮未重新导出含模型完整包。
 
 ## [0.4.3] — 2026-12-30
 
@@ -79,3 +105,4 @@
 [0.4.1]: https://github.com/masiro-moe/moeflow-client/releases/tag/v0.4.1
 [0.4.2]: https://github.com/masiro-moe/moeflow-client/releases/tag/v0.4.2
 [0.4.3]: https://github.com/masiro-moe/moeflow-client/releases/tag/v0.4.3
+[0.4.4]: https://github.com/masiro-moe/moeflow-client/releases/tag/v0.4.4

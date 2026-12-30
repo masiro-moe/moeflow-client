@@ -2,6 +2,7 @@
 
 * 默认只跑 CPU（全核）；模型 / 依赖 / bench 页面缺失 → skip。
 * DML 真机 smoke 默认 skip；单独跑：`MOEFLOW_OCR_TEST_DML=1 pytest tests/test_ocr_smoke.py -k dml -s`。
+* 实测记录见 `_ebook_import_shots/REPORT-neko-ocr.md`。
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from moeflow_client.ocr.engine import get_engine, reset_engine
 PAGE = Path(
     os.environ.get(
         "MOEFLOW_OCR_SMOKE_PAGE",
-        str(Path(__file__).resolve().parent / "fixtures" / "ocr_smoke_page.jpg"),
+        r"C:\msr\nekoneko-v8-30p-bench\pages\s01_spine003_part0003.jpg",
     )
 )
 #: s01 目录页第一行：第71話 まひろと自撮りブーム 003（整页像素 bbox）
@@ -37,7 +38,7 @@ def _ready():
     if not info["available"]:
         pytest.skip(f"OCR 模型/依赖不可用: {info.get('reason')}")
     if not PAGE.is_file():
-        pytest.skip(f"页面素材不存在: {PAGE}")
+        pytest.skip(f"bench 页面不存在: {PAGE}")
     return engine, PAGE.read_bytes()
 
 

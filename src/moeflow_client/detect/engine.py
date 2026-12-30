@@ -1,7 +1,7 @@
 """本地框选（RT-DETRv2 · `ogkalu/comic-text-and-bubble-detector`）：Neko 客户端同款文本块检测。
 
-与旧 `comic_det_int8.onnx`（letterbox + 概率 mask 连通域）是**两条完全不同的链路**，这里按
-RT-DETRv2 官方预处理/后处理口径实现：
+与旧 `comic_det_int8.onnx`（letterbox + 概率 mask 连通域）是**两条完全不同的链路**，这里照
+`C:\\msr\\nekoneko-v8-30p-bench\\run_bench.py::run_detector_page` 的实测口径移植：
 
 1. **预处理**：整页 RGB **直接 resize 到 640×640**（`cv2.INTER_LINEAR`，没有 letterbox、没有 pad），
    `float32 * rescale`（`rescale = 1/255 = 0.00392156862745098`），NCHW `[1,3,640,640]`；
@@ -110,7 +110,7 @@ SIZE = 640
 #: `1/255`：uint8 → [0,1] float32
 RESCALE = 0.00392156862745098
 #: 低置信度框丢弃阈值默认值：**0.5**（task-229：对齐 Neko 客户端默认；embed0004 上 >=0.5 恰好 12 框 = Neko 截图）。
-#: 旧值 0.3 来自「尽量不漏」的基准配置，不是 Neko App 的口径。
+#: 旧值 0.3 来自 `nekoneko-v8-30p-bench/config/benchmark.json` 的「尽量不漏」基准配置，不是 Neko App 的口径。
 SCORE_THRESHOLD = DEFAULT_SCORE_THRESHOLD
 #: 兼容旧名（旧代码/测试 import `THRESHOLD`）——与 `SCORE_THRESHOLD` 同值
 THRESHOLD = SCORE_THRESHOLD

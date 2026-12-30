@@ -14,7 +14,7 @@
    * anthropic → **原生** `/v1/messages`（`x-api-key` + `anthropic-version`；无 temperature/top_p）；
    * 其余 8 家 → OpenAI 兼容 `/chat/completions`（按调研 §4.2 映射 max_tokens / 思考字段）。
 
-⚠️ **`think` 的坑**（`<internal-tools>/test_ollama2.py` 实测）：ollama 的思考模型
+⚠️ **`think` 的坑**（`local-infra/test_ollama2.py` 实测）：ollama 的思考模型
 （gemma4 等）默认会把内容全放进 `thinking` 字段，`response` 永远为空。因此
 **发往 ollama 的请求体里永远显式带 `think`**：缺省 `false`，只有调用方明确
 `think: true` 才开启。这是本模块的第一硬规则（`build_ollama_payload` / profile builder）。

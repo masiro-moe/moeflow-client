@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
 
@@ -164,7 +163,7 @@ def test_resolve_import_classification_rules():
 def test_analyze_real_fonts_cmap_glyph_coverage():
     """真实字体（本机字体目录；不存在则跳过）：Gakusan 系列 fm 已挂整套汉字的假名专用字体
     **不会**被 cmap 误判成 kana_only；其家族名给出 name_hint 提示。"""
-    root = Path(os.environ.get("MOEFLOW_FONT_SAMPLE_DIR", str(Path(__file__).resolve().parent / "fixtures" / "font_samples")))
+    root = Path(r"C:\msr\epub素材\font")
     antique = root / "G-OTF アンチック Std AN M.otf"
     body_font = root / "G-OTF 新ゴ Pro R.otf"
     if not antique.exists() or not body_font.exists():

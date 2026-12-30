@@ -48,7 +48,10 @@ from .throttle import (
     get_automation_throttle,
 )
 
-__all__ = ["router", "OnlineProvider", "OnlineOutboxWorker", "CREATE_TABLE_SQL", "OnlineHttpError", "invalidate_pending_for_manual"]
+__all__ = [
+    "CREATE_TABLE_SQL", "ONLINE_FILES_PAGE_SIZE", "OnlineHttpError", "OnlineOutboxWorker",
+    "OnlineProvider", "fetch_all_online_pages", "invalidate_pending_for_manual", "router",
+]
 
 logger = logging.getLogger("moeflow_client.online_workspace")
 
@@ -184,6 +187,98 @@ class OnlineProvider:
             return resp.json()
         except Exception:  # noqa: BLE001
             return resp.text
+
+
+#: 服务端列表分页上限是 100（APIKIT_PAGINATION_MAX_LIMIT）：客户端必须 limit=100 并按页翻完，
+#: 不能请求 1000 再按 len<1000 判短页。这里统一给 online_bridge / online_actions 的「全量文件列表」用。
+ONLINE_FILES_PAGE_SIZE = 100
+ONLINE_LIST_MAX_PAGES = 500
+
+
+def _request_json_with_headers(provider: OnlineProvider, path: str, params: dict[str, Any] | None = None) -> tuple[Any, httpx.Headers]:
+    """GET 一页 JSON + 响应头（OnlineHttpError 语义与 request_json 一致）。"""
+    query = {str(k): v for k, v in (params or {}).items() if v is not None}
+    # 用已依赖的 httpx.QueryParams 做查询串编码（不新增任何 URL/网络库依赖）
+    qs = str(httpx.QueryParams(query)) if query else ""
+    url = f"{path}?{qs}" if qs else path
+    resp = provider.request("GET", url)
+    if resp.status_code >= 400:
+        detail: Any = None
+        try:
+            detail = resp.json()
+        except Exception:  # noqa: BLE001
+            detail = resp.text[:500]
+        raise OnlineHttpError(f"HTTP_{resp.status_code}", str(detail)[:500], resp.status_code, detail)
+    if not resp.content:
+        return None, resp.headers
+    try:
+        return resp.json(), resp.headers
+    except Exception:  # noqa: BLE001
+        return resp.text, resp.headers
+
+
+def _payload_list(payload: Any) -> list[Any] | None:
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        for key in ("data", "items", "files"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return value
+    return None
+
+
+def fetch_all_online_pages(
+    provider: OnlineProvider,
+    path: str,
+    *,
+    params: dict[str, Any] | None = None,
+    page_size: int = ONLINE_FILES_PAGE_SIZE,
+    max_pages: int = ONLINE_LIST_MAX_PAGES,
+) -> list[dict[str, Any]]:
+    """按服务端分页取全量列表（默认 limit=100，不超过服务端上限）。
+
+    结束条件（任一）：返回空/非列表；``x-pagination-count`` 总数已取满；无总数时本页短于 page_size；
+    服务端忽略 page 参数（整页都是已见 id → 本页无新增）→ 防死循环；达到 max_pages。
+    ``x-pagination-count`` 存在且总数 > 页大小时以总数为准（服务端把 limit 截得更低也能取全）。
+    """
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    size = max(1, int(page_size))
+    for page in range(1, max(1, int(max_pages)) + 1):
+        query = dict(params or {})
+        query["page"] = page
+        query["limit"] = size
+        payload, headers = _request_json_with_headers(provider, path, query)
+        items = _payload_list(payload)
+        if not items:
+            break
+        total: int | None = None
+        raw_total = headers.get("x-pagination-count")
+        if raw_total is not None and str(raw_total).strip() != "":
+            try:
+                total = int(str(raw_total).strip())
+            except (TypeError, ValueError):
+                total = None
+        added = 0
+        for raw in items:
+            if not isinstance(raw, dict):
+                continue
+            ident = str(raw.get("id") or "")
+            if ident:
+                if ident in seen:
+                    continue
+                seen.add(ident)
+            out.append(raw)
+            added += 1
+        if added == 0:
+            break
+        if total is not None and total > 0:
+            if len(out) >= total:
+                break
+        elif len(items) < size:
+            break
+    return out
 
 
 def _discard_outbox_rows(db: Any, rows: list[Any], ts_ms: int) -> int:

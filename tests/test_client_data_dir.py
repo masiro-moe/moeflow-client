@@ -14,7 +14,7 @@
 * ``__main__.main``：迁移发生在 ``resolve_settings`` / ``create_app`` 之前；显式不同目录不迁移；缺省读指针。
 
 隔离：所有写文件测试都把 ``MOEFLOW_PACKAGE_ROOT`` 指向 tmp_path；autouse fixture 在每条用例前后
-对比真实源码根的指针文件，确保测试绝不污染真实包根。
+对比真实源码根（``C:\\msr\\moeflow-client``）的指针文件，确保测试绝不污染真实包根。
 """
 
 from __future__ import annotations
@@ -33,9 +33,9 @@ from moeflow_client.api import client_data as client_data_api
 from moeflow_client.app import create_app, default_data_dir
 
 TESTS_DIR = Path(__file__).resolve().parent
-CLIENT_ROOT = TESTS_DIR.parent  # 真实源码根（测试不得写它）
+CLIENT_ROOT = TESTS_DIR.parent  # C:\msr\moeflow-client（真实源码根，测试不得写它）
 WORKSPACE_ROOT = CLIENT_ROOT.parent
-PACKAGE_SCRIPT = CLIENT_ROOT / "scripts" / "package_client.py"
+PACKAGE_SCRIPT = WORKSPACE_ROOT / "_r15_pack_work" / "package_client.py"
 
 GET_KEYS = {
     "current",
@@ -1121,8 +1121,6 @@ def test_generated_launchers_read_pointer_and_set_package_root(package_script):
 
 
 def test_both_launchers_are_generated_by_package_script():
-    if not PACKAGE_SCRIPT.is_file():
-        pytest.skip("内部便携打包脚本不在公开仓库中")
     source = PACKAGE_SCRIPT.read_text(encoding="utf-8")
     assert '"启动 MoeFlow 测试版.cmd": build_launcher(browser_only=False' in source
     assert '"启动 MoeFlow 测试版-浏览器模式.cmd": build_launcher(browser_only=True' in source

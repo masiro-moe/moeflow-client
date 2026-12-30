@@ -1,6 +1,6 @@
 """PP-OCRv6 det/rec 后处理 + 块内「行 → 原文」合并（task-216）。
 
-算法部分**参照 PP-OCRv6 / PaddleOCR 的公开实现移植**
+算法部分**照 `C:\\msr\\nekoneko-v8-30p-bench\\run_bench.py` L481–693 的 PP-OCRv6 实现移植**
 （DBPostProcess 自 PaddleOCR 适配，Apache-2.0），阈值/公式均未改：
 `_get_mini_boxes` / `_box_score_fast` / `_unclip` / `_boxes_from_bitmap` /
 `_get_rotate_crop_image` / `_resize_norm_rec` / `_ctc_decode`。

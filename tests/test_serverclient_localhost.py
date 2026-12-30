@@ -24,8 +24,8 @@ def test_loopback_ip_and_range_hosts_unchanged():
         assert _host(sc) == "127.0.0.1"
     finally:
         sc.close()
-    sc2 = ServerClient(ServerConfig(url="http://192.168.254.50:8080"))
+    sc2 = ServerClient(ServerConfig(url="http://192.168.1.50:8080"))
     try:
-        assert _host(sc2) == "192.168.254.50"
+        assert _host(sc2) == "192.168.1.50"
     finally:
         sc2.close()

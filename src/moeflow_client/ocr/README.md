@@ -1,6 +1,6 @@
 # 本地文字识别（PP-OCRv6 medium + Korean rec）
 
-本地 OCR 引擎 + 设置 + `/local/v1/ocr/*` API；支持注音过滤与按原文语言选择韩语 rec。
+task-216 · 本地 OCR 引擎 + 设置 + `/local/v1/ocr/*` API；task-225 注音过滤；task-235 韩语识别（按原文语言选 rec）。
 
 ## 流程
 
@@ -16,7 +16,8 @@
   → 块内合并：竖排按列右→左、列内上→下；横排按行上→下、行内左→右；行间 `\n`
 ```
 
-算法参照 PaddleOCR DBPostProcess 的 ONNX 适配实现（Apache-2.0），**阈值/公式未改**。
+算法移植自 `C:\msr\nekoneko-v8-30p-bench\run_bench.py` L481–693（PaddleOCR DBPostProcess
+的 ONNX 适配，Apache-2.0），**阈值/公式未改**。
 
 ## 模型与来源
 
@@ -27,9 +28,9 @@
   - `PaddlePaddle/PP-OCRv6_medium_rec_onnx`（76,554,979 B，SHA256 `9c09abf0…`）
   - **韩语 rec（task-235）**：`PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx`（13,418,787 B，SHA256 `92f0b778…`；
     yml 96,039 B，`f757fa1c…`；字典 11,945 字含韩文）→ `models/ppocr/medium/v5/korean-mobile-rec/`；
-    见 `docs/models/korean-ppocrv5-rec-MODEL_CARD.md`。det 仍用 medium det；medium rec 原样不动。
-- 许可：**Apache-2.0**（PaddlePaddle PP-OCRv6）；见 `docs/models/models.json`、
-  `docs/models/Apache-2.0.txt`。模型权重不随本仓库分发，需自行下载，不自带额外训练。
+    见 `models/licenses/korean-ppocrv5-rec-MODEL_CARD.md`。det 仍用 medium det；medium rec 原样不动。
+- 许可：**Apache-2.0**（PaddlePaddle PP-OCRv6）；见 `models/models.json`、
+  `models/licenses/Apache-2.0.txt`。模型权重按原样捆绑，不自带额外训练。
 - `inference.yml` 的 `PostProcess.character_dict` 是 rec 字典；`characters = ["blank"] + 字典 + [" "]`。
 
 ## 设置（`data_dir/ocr_settings.json`）
@@ -117,7 +118,7 @@ results = engine.recognize_blocks(image_bytes, blocks)  # task-228：同序返�
 * **实测**（合成韩语图 `tests/fixtures/ocr_korean/korean_synth.png`，malgun.ttf 3 行，CPU 24 核）：
   `recognize_page(..., language="ko")` → `안녕하세요\n이것은 테스트입니다\n한국어 문자 인식 테스트`（conf 0.9924，
   ≈2.0–2.6s 首调用）；同图 `language="ja"` → medium rec 输出空（无韩文）；`ko_KR` 命中缓存；2-worker 并行
-  3 块正确。
+  3 块正确（见 `_ebook_import_shots/REPORT-ocr-korean.md`）。
 * **UI**：未改前端（可选）。`health.rec_models` / `settings.model.rec_models` 可直接显示
   「韩语用 Korean rec；其它语言用 PP-OCRv6 medium」。
 
@@ -170,8 +171,8 @@ Neko 客户端是在上游/LLM prompt 层把注音当噪音去掉（app 内嵌 L
 > 为什么不用全页「中位行高 × 0.55」：竖排行的**高**随列长变化（`ね` 高 44、整列 `寝なさーい！！` 高 335），
 > 应该用「行厚」（`min(w,h)`）并与邻近主行比。s22 实测：`はや/早く`=0.53、`ね/寝なさーい！！`=0.45、
 > `いえひと/家の人が`=0.74、`レベル/マヒロン LV36`=0.46(横排)。
-> 真页实测：s22 丢 9 条、s21 丢 15 条（含横排 `レベル`）、s01 无注音页 0 误删。
-> 注：真实页面回归用例不随公开仓库分发；公开测试使用合成用例。
+> 真页实测：s22 丢 9 条、s21 丢 15 条（含横排 `レベル`）、s01 无注音页 0 误删；详见
+> `_ebook_import_shots/REPORT-neko-ocr-ruby.md`。
 
 已知边界：注音必须与主行在**同一个块/同一页结果**里（块裁图若只含注音、不含主行则无法判定，会保留）；
 横排只处理「上方」注音；极端倾斜/异形边框未覆盖；阈值可在 `postprocess.py` 顶部调。

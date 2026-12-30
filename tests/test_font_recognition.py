@@ -2,7 +2,7 @@
 
 覆盖：
 * 权重名 / 常改 family 归一、字符分类（假名 / 汉字 / 字母数字；标点不参与）、取字符、vertices/bbox；
-* 系统字体回退时：用 Windows 系统字体（msgothic → 正文池、meiryo → 假名池）搭临时候选目录，端到端跑
+* 无 F: 字库时：用 Windows 系统字体（msgothic → 正文池、meiryo → 假名池）搭临时候选目录，端到端跑
   渲染 → 识别 → 候选（`face`/`family`/`weight`/`score`）以及 API（上传图 → 建框 → POST recognize）；
 * 显式设置 MOEFLOW_FONT_RECOGNITION_KANJI_DIR / KANA_DIR 指向 Gakusan 目录时（skipif）：
   真字体合成「アンチック+太ゴ」「リュウミン」「纯假名」三类（旧 Gakusan 兼容路径，非默认）；
@@ -34,7 +34,7 @@ from moeflow_client.api import font_recognition as api_font_recognition  # noqa:
 from moeflow_client.fonts import recognition as R  # noqa: E402
 
 WIN_FONTS = Path(r"C:\Windows\Fonts")
-#: round-32：默认不再指向固定测试目录；只有测试进程启动时显式设置 env 才跑真 Gakusan 兼容用例。
+#: round-32：默认不再指向 F:；只有测试进程启动时显式设置 env 才跑真 Gakusan 兼容用例。
 REAL_FONTS_OK = (
     bool(R.DEFAULT_KANJI_DIR)
     and bool(R.DEFAULT_KANA_DIR)
@@ -49,7 +49,7 @@ BOX = [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]
 # ---------------------------------------------------------------------------
 @pytest.fixture()
 def sys_font_catalog(tmp_path, monkeypatch):
-    """临时候选目录：kanji 池 = msgothic.ttc；kana 池 = meiryo.ttc（不依赖固定测试目录）。"""
+    """临时候选目录：kanji 池 = msgothic.ttc；kana 池 = meiryo.ttc（不依赖 F: 盘）。"""
     src_kanji = WIN_FONTS / "msgothic.ttc"
     src_kana = WIN_FONTS / "meiryo.ttc"
     if not (src_kanji.is_file() and src_kana.is_file()):
@@ -243,7 +243,7 @@ def test_catalog_scan_system_fonts(sys_font_catalog):
 
 
 # ---------------------------------------------------------------------------
-# 2. 打分核心（系统字体临时目录；不依赖固定测试目录）
+# 2. 打分核心（系统字体临时目录；不依赖 F:）
 # ---------------------------------------------------------------------------
 def test_recognize_text_system_fonts(sys_font_catalog):
     text = "日本語のテストあいう"
@@ -326,9 +326,9 @@ def test_recognize_text_errors(sys_font_catalog):
 
 
 # ---------------------------------------------------------------------------
-# 3. 真 Gakusan 字库合成（skipif 无字体目录）
+# 3. 真 Gakusan 字库合成（skipif 无 F:）
 # ---------------------------------------------------------------------------
-@pytest.mark.skipif(not REAL_FONTS_OK, reason="Gakusan / Gakusan Kana 兼容字体目录不存在")
+@pytest.mark.skipif(not REAL_FONTS_OK, reason="F: Gakusan / Gakusan Kana 字体目录不存在")
 def test_recognize_text_gakusan_mixed_and_body():
     kana_antique = os.path.join(R.DEFAULT_KANA_DIR, "G-OTF アンチック Std AN M.otf")
     kanji_futogo = os.path.join(R.DEFAULT_KANJI_DIR, "G-OTF 太ゴB101 Pro .otf")
@@ -340,8 +340,8 @@ def test_recognize_text_gakusan_mixed_and_body():
     assert res["kanji"][0]["family_key"] == "g-otffutogob101pro"
     assert res["kanji"][0]["weight"] == "B"
     assert res["kana_source"]["recommended"] == "kana"
-    # 常改 ProN 合并：variants 里应列出「常改…」（仅当旧版兼容目录里该常改 face 文件被收录进目录时才有）。
-    # task-279 回归排查：旧版 Gakusan 兼容目录只有 36 个文件 —— 常改新ゴ/新丸ゴ/リュウミン/じゅん/教科書ICA/
+    # 常改 ProN 合并：variants 里应列出「常改…」（仅当 F: 目录里该常改 face 文件被收录进目录时才有）。
+    # task-279 回归排查：当前机器 F: Gakusan 目录只有 36 个文件 —— 常改新ゴ/新丸ゴ/リュウミン/じゅん/教科書ICA/
     # 中ゴシックBBB 在目录里，但 **太ゴB101 没有常改 ProN 文件**（36 个文件逐一核对）→ 合成图的 kanji top1
     # 是通常版 太ゴB101 Pro（variants=[]）。旧断言假设目录里有常改太ゴB101，是既存失败（旧代码副本同样 variants=[]）。
     top_variants = list(res["kanji"][0].get("variants") or [])
@@ -362,7 +362,7 @@ def test_recognize_text_gakusan_mixed_and_body():
     assert res2["kana_in_body"][0]["family_key"] == "g-otfryuminpro"
 
 
-@pytest.mark.skipif(not REAL_FONTS_OK, reason="Gakusan / Gakusan Kana 兼容字体目录不存在")
+@pytest.mark.skipif(not REAL_FONTS_OK, reason="F: Gakusan / Gakusan Kana 字体目录不存在")
 def test_recognize_text_gakusan_kana_only():
     kana_font = os.path.join(R.DEFAULT_KANA_DIR, "G-OTF アンチック Std AN B.otf")
     res = R.recognize_text("まかせとけ", _render("まかせとけ", kana_font=kana_font))
@@ -372,9 +372,9 @@ def test_recognize_text_gakusan_kana_only():
     assert res["kana_source"]["recommended"] == "kana"
 
 
-@pytest.mark.skipif(not REAL_FONTS_OK, reason="Gakusan / Gakusan Kana 兼容字体目录不存在")
+@pytest.mark.skipif(not REAL_FONTS_OK, reason="F: Gakusan / Gakusan Kana 字体目录不存在")
 def test_catalog_health_real_gakusan():
-    # task-279 回归排查：旧版 Gakusan 兼容目录实际只有 36 个正文 face（7 family：新ゴ/新丸ゴ/リュウミン/じゅん/
+    # task-279 回归排查：本机 F: 的 Gakusan 目录实际只有 36 个正文 face（7 family：新ゴ/新丸ゴ/リュウミン/じゅん/
     # 教科書ICA/中ゴシックBBB/太ゴB101）+ Gakusan Kana 17 faces / 5 family。旧注释写 42 faces 是乐观数字
     # （7 个常改 ProN 不在目录里）。task-265 时的旧代码（iso_src 副本）在这台机器上同样得到 kanji_fonts=36、
     # items=53，所以这里按「实际目录」断言（改前 42/59 的断言是既存的已知失败，与 task-279 无关）。
@@ -517,7 +517,7 @@ def test_library_items_from_system_fonts(sys_font_catalog):
         assert "Gakusan" in it["source_note"] and "task-258" in it["source_note"]
 
 
-@pytest.mark.skipif(not REAL_FONTS_OK, reason="Gakusan / Gakusan Kana 兼容字体目录不存在")
+@pytest.mark.skipif(not REAL_FONTS_OK, reason="F: Gakusan / Gakusan Kana 字体目录不存在")
 def test_library_items_real_gakusan():
     # task-279 回归排查：53 = 实际目录齐备的 36 正文 faces（7 通常版 family）+ 15 个常改 ProN face（5 个常改 family：
     # 新丸ゴ 5 / リュウミン 4 / 教科書ICA 3 / じゅん 2 / 中ゴシックBBB 1）+ 17 假名 faces（5 family）→ 17 个 family_key；
@@ -531,7 +531,7 @@ def test_library_items_real_gakusan():
     base_kanji = {f.family_key for f in cat.fonts_for("kanji")}
     kana_keys = {f.family_key for f in cat.fonts_for("kana")}
     jo_keys = {R._library_family_key(f) for f in cat.fonts_for("kanji") if f.is_jo}
-    # 旧版兼容目录：常改 face 只有 新丸ゴ/リュウミン/じゅん/教科書ICA/中ゴシックBBB 的 5 个 families（15 faces）
+    # 本机 F: 目录：常改 face 只有 新丸ゴ/リュウミン/じゅん/教科書ICA/中ゴシックBBB 的 5 个 families（15 faces）
     # （常改新ゴ、常改太ゴB101 不在目录里）→ jo_keys 5、keys 19→17（7+5+5=17）
     assert len(base_kanji) == 7 and len(kana_keys) == 5 and len(jo_keys) == 5
     assert set(keys) == set(base_kanji) | set(kana_keys) | set(jo_keys)
@@ -878,7 +878,7 @@ def test_recognize_text_combos_system_fonts(sys_font_catalog):
     assert all(c["kind"] in ("kana_only", "single") for c in res_k["combos"])
 
 
-@pytest.mark.skipif(not REAL_FONTS_OK, reason="Gakusan / Gakusan Kana 兼容字体目录不存在")
+@pytest.mark.skipif(not REAL_FONTS_OK, reason="F: Gakusan / Gakusan Kana 字体目录不存在")
 def test_recognize_text_combos_real_gakusan():
     kana_antique = os.path.join(R.DEFAULT_KANA_DIR, "G-OTF アンチック Std AN M.otf")
     kanji_futogo = os.path.join(R.DEFAULT_KANJI_DIR, "G-OTF 太ゴB101 Pro .otf")

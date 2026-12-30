@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+import io
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -50,6 +52,27 @@ def _save(api: Api, pid: str, oid: str):
         "/automation/exports/save-to-workspace",
         json={"project_id": pid, "output_id": oid},
     )
+
+
+def _make_fake_psd_output(api: Api, app, *, name: str = "PSD 文件夹测试"):
+    """不改真实 PSD 生成：先建普通导出，再把文件替换为 PSD ZIP、记录改成 type=3。"""
+    pid, out = _make_zip_output(api, app, name=name)
+    row = app.state.db.query_one("SELECT * FROM output WHERE oid = ?", (out["id"],))
+    src = app.state.storage.root / "exports" / out["id"] / str(row["stored_name"])
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("PSD/0001.psd", b"8BPS-fake")
+        zf.writestr("PSD/0002.psd", b"8BPS-fake-2")
+        zf.writestr("manifest.json", '{"pages":2}')
+        zf.writestr("说明.txt", "PSD 说明")
+    src.write_bytes(buf.getvalue())
+    file_name = f"{name} - 简体中文 - PSD.zip"
+    with app.state.db.transaction() as conn:
+        conn.execute(
+            "UPDATE output SET type = 3, file_name = ? WHERE oid = ?",
+            (file_name, out["id"]),
+        )
+    return pid, out["id"], file_name
 
 
 # ---------------------------------------------------------------------------
@@ -503,3 +526,75 @@ def test_output_list_reports_disk_state_for_recent_history(app, api):
     # 只读列表查询不能在缺失时偷偷补文件
     assert not saved_path.exists()
     assert not original.exists()
+
+
+# ---------------------------------------------------------------------------
+# 4. save-psd-folder：自动导出的 PSD 文件夹模式
+# ---------------------------------------------------------------------------
+def test_save_psd_folder_extracts_and_replaces(app, api):
+    pid, oid, file_name = _make_fake_psd_output(api, app, name="PSD 文件夹")
+    res = api.post(
+        "/automation/exports/save-psd-folder",
+        json={"project_id": pid, "output_id": oid},
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["saved"] is True and body["mode"] == "folder"
+    assert body["file_name"] == file_name[:-4]  # 去掉 .zip
+    folder = Path(body["folder_path"])
+    root = (app.state.storage.root / "exports").resolve()
+    assert folder.is_dir() and root in folder.resolve().parents
+    assert folder.name == file_name[:-4]
+    assert body["dir"] == str(root / "PSD 文件夹")
+    assert body["relative_path"] == f"exports/PSD 文件夹/{folder.name}"
+    assert (folder / "PSD" / "0001.psd").read_bytes() == b"8BPS-fake"
+    assert (folder / "PSD" / "0002.psd").read_bytes() == b"8BPS-fake-2"
+    assert (folder / "manifest.json").read_text(encoding="utf-8") == '{"pages":2}'
+    assert (folder / "说明.txt").read_text(encoding="utf-8") == "PSD 说明"
+    assert body["file_count"] == 4
+    kinds = {Path(item["relative_path"]).name: item["kind"] for item in body["files"]}
+    assert kinds == {
+        "0001.psd": "psd",
+        "0002.psd": "psd",
+        "manifest.json": "manifest",
+        "说明.txt": "readme",
+    }
+    # 原导出 ZIP 保留（最近导出记录仍可用）
+    row = app.state.db.query_one("SELECT * FROM output WHERE oid = ?", (oid,))
+    src = root / oid / str(row["stored_name"])
+    assert src.is_file() and src.suffix == ".zip"
+    # 再导一次：旧文件被替换，不残留
+    (folder / "PSD" / "stale.psd").write_bytes(b"stale")
+    with zipfile.ZipFile(src, "w") as zf:
+        zf.writestr("PSD/0001.psd", b"new")
+    res2 = api.post(
+        "/automation/exports/save-psd-folder",
+        json={"project_id": pid, "output_id": oid},
+    )
+    assert res2.status_code == 200, res2.text
+    assert (folder / "PSD" / "0001.psd").read_bytes() == b"new"
+    assert not (folder / "PSD" / "stale.psd").exists()
+    assert not list(folder.parent.glob("*.tmp"))
+
+
+def test_save_psd_folder_rejects_non_psd_output(app, api):
+    pid, out = _make_zip_output(api, app, name="非 PSD")
+    res = api.post(
+        "/automation/exports/save-psd-folder",
+        json={"project_id": pid, "output_id": out["id"]},
+    )
+    assert res.status_code == 422 and res.json()["code"] == "OUTPUT_NOT_PSD"
+
+
+def test_save_psd_folder_rejects_path_traversal(app, api):
+    pid, oid, _ = _make_fake_psd_output(api, app, name="恶意 ZIP")
+    row = app.state.db.query_one("SELECT * FROM output WHERE oid = ?", (oid,))
+    src = app.state.storage.root / "exports" / oid / str(row["stored_name"])
+    with zipfile.ZipFile(src, "w") as zf:
+        zf.writestr("../evil.txt", b"evil")
+    res = api.post(
+        "/automation/exports/save-psd-folder",
+        json={"project_id": pid, "output_id": oid},
+    )
+    assert res.status_code == 422 and res.json()["code"] == "PSD_ARCHIVE_INVALID"
+    assert not (app.state.storage.root / "exports" / "evil.txt").exists()

@@ -39,11 +39,12 @@ whiten state 文件是**信封**（前端 PUT 的 state 原样存 `state` 字段
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -55,6 +56,7 @@ __all__ = [
     "GENERATIVE_PARTS",
     "STATE_SCHEMA",
     "STATE_VERSION",
+    "STATE_CATEGORY_KEYS",
     "GENERATIVE_SCHEMA",
     "GENERATIVE_VERSION",
     "safe_cache_root",
@@ -64,6 +66,7 @@ __all__ = [
     "read_whiten_state",
     "write_whiten_state",
     "delete_whiten_state",
+    "prepare_whiten_state",
     "generative_root",
     "generative_page_dir",
     "generative_manifest_path",
@@ -86,6 +89,8 @@ GENERATIVE_PARTS = ("cache", "export_browser", "whiten-generative")
 
 STATE_SCHEMA = "moeflow.whiten-state.v1"
 STATE_VERSION = 1
+#: whiten-state.categories 的五个图层类别（缺省视为可见；automation 初始化时全 true）。
+STATE_CATEGORY_KEYS = ("bubble", "text", "solid", "dot", "generative")
 GENERATIVE_SCHEMA = "moeflow.whiten-generative.v1"
 GENERATIVE_VERSION = 1
 
@@ -241,6 +246,101 @@ def delete_whiten_state(storage_root: str | Path, project_id: str, file_id: str)
     except (OSError, ValueError):
         return False
     return False
+
+
+def prepare_whiten_state(
+    existing: Mapping[str, Any] | None,
+    layer_ids: Sequence[str] = (),
+    *,
+    restore_deleted: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """合并已有 whiten-state 与本次可用图层 id（自动化涂白用；纯函数，不改输入）。
+
+    规则（与 psd-studio `planWhitenStateEntries` 的可见性语义一致）：
+
+    - 已有 state 的 `layers` / `visible` / `order` / `orderByTarget` / `categories` /
+      `master` / `deletedLayers` / 其它字段全部保留（深拷贝后只做补缺与 `deletedLayers`
+      显式恢复）；**不会**改写已有图层的可见性/顺序，也不会把新层写进 `orderByTarget`
+      （psd-studio 会按默认覆盖优先级插入未列出的层）。
+    - `categories` 缺的类别补 true，`master` 缺省补 true（已有 false 保留）。
+    - 新图层 id（`layer_ids` 里尚未出现在 `layers` 的）：补 `{"visible": True}`；已在
+      `deletedLayers` 的不复活（除非 `restore_deleted=True`，此时只从 `deletedLayers`
+      移除本次显式重新生成的 id；该开关默认关闭）。
+    - 已有图层在 `layers` 中 `visible=false` 的保持隐藏；缺失的 `order` 不补（避免打乱
+      用户顺序/默认优先级）。
+    - 新建 state：`version=1`、五类 categories 全 true、`master=true`、`layers` 列出
+      全部 `layer_ids`（visible=true）、`orderByTarget={}`、`selectedTargets=[]`、
+      `declinedTargets=[]`。
+
+    返回 `(state, report)`；`report` 记录 created / added_layer_ids / kept_deleted_layer_ids /
+    kept_hidden_layer_ids / restored_layer_ids / categories_initialized 等，供 API 回传。
+    """
+    created = not isinstance(existing, Mapping)
+    state: dict[str, Any] = {} if created else copy.deepcopy(dict(existing))
+    report: dict[str, Any] = {
+        "created": created,
+        "added_layer_ids": [],
+        "existed_layer_ids": [],
+        "kept_hidden_layer_ids": [],
+        "kept_deleted_layer_ids": [],
+        "restored_layer_ids": [],
+        "categories_initialized": [],
+        "master_initialized": False,
+        "order_by_target_initialized": False,
+    }
+    if "version" not in state:
+        state["version"] = STATE_VERSION
+
+    raw_categories = state.get("categories")
+    categories = dict(raw_categories) if isinstance(raw_categories, Mapping) else {}
+    for key in STATE_CATEGORY_KEYS:
+        if key not in categories:
+            categories[key] = True
+            report["categories_initialized"].append(key)
+    state["categories"] = categories
+    if "master" not in state:
+        state["master"] = True
+        report["master_initialized"] = True
+    if not isinstance(state.get("orderByTarget"), Mapping):
+        state["orderByTarget"] = {}
+        report["order_by_target_initialized"] = True
+    for key in ("selectedTargets", "declinedTargets"):
+        if key not in state:
+            state[key] = []
+
+    raw_layers = state.get("layers")
+    layers: dict[str, Any] = dict(raw_layers) if isinstance(raw_layers, Mapping) else {}
+    raw_deleted = state.get("deletedLayers")
+    had_deleted_field = isinstance(raw_deleted, list)
+    deleted = [str(item) for item in raw_deleted] if had_deleted_field else []
+    deleted_set = set(deleted)
+
+    seen: set[str] = set()
+    for raw_id in layer_ids:
+        lid = str(raw_id or "").strip()
+        if not lid or lid in seen:
+            continue
+        seen.add(lid)
+        if lid in deleted_set:
+            if restore_deleted:
+                deleted = [item for item in deleted if item != lid]
+                deleted_set.discard(lid)
+                report["restored_layer_ids"].append(lid)
+            else:
+                report["kept_deleted_layer_ids"].append(lid)
+                continue
+        current = layers.get(lid)
+        if not isinstance(current, Mapping):
+            layers[lid] = {"visible": True}
+            report["added_layer_ids"].append(lid)
+        else:
+            report["existed_layer_ids"].append(lid)
+            if current.get("visible") is False:
+                report["kept_hidden_layer_ids"].append(lid)
+    state["layers"] = layers
+    if had_deleted_field or restore_deleted:
+        state["deletedLayers"] = deleted
+    return state, report
 
 
 # ---------------------------------------------------------------------------

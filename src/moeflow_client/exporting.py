@@ -100,7 +100,7 @@ _LABELPLUS_HEADER = (
     "可使用 LabelPlus Photoshop 脚本导入 psd 中\r\n"
 )
 
-#: 带字体块（MOEFLOW-FONTS 1）
+#: 带字体块（MOEFLOW-FONTS 1；契约 `C:\msr\psd-studio\docs\PLAN.md` §1）
 FONTS_MARKER = "#MOEFLOW-FONTS 1"
 FONTS_VERSION = 1
 

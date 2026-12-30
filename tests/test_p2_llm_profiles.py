@@ -500,14 +500,14 @@ def test_existing_user_lan_profile_is_kept_when_reloading(api: Asgi, app, make_a
         api,
         alias="我的局域网 Ollama",
         provider="ollama",
-        base_url="http://192.168.254.254:11434",
+        base_url="http://192.168.1.190:11434",
     )
     data_dir = app.state.settings.data_dir
     api2 = Asgi(make_app(data_dir=data_dir))
     items = list_profiles(api2)
     # 旧文件里已有的用户配置原样保留；初始化不会额外补 LAN / 测试 IP 配置
     kept = [item for item in items if item["id"] == created["id"]]
-    assert kept and kept[0]["base_url"] == "http://192.168.254.254:11434"
+    assert kept and kept[0]["base_url"] == "http://192.168.1.190:11434"
     assert [item["alias"] for item in items] == [DEFAULT_LOCAL_ALIAS, "我的局域网 Ollama"]
     assert all(
         not item["base_url"].startswith("http://192.168.")
@@ -526,7 +526,7 @@ url = "{SERVER}"
 
 [llm]
 provider = "ollama"
-base_url = "http://192.168.254.254:11434"
+base_url = "http://192.168.1.190:11434"
 model = "gemma4:E4B-Q6"
 temperature = 0.35
 think = true
@@ -540,11 +540,11 @@ api_key = "sk-legacy-inline-9999"
     items = body["items"]
     # 第 1 个 = 从 [llm] 迁移（用户显式写过的旧地址按原 URL 保留，不再作为默认预置）
     assert [item["alias"] for item in items] == [
-        "Ollama（http://192.168.254.254:11434）",
+        "Ollama（http://192.168.1.190:11434）",
         DEFAULT_LOCAL_ALIAS,
     ]
     migrated = items[0]
-    assert migrated["base_url"] == "http://192.168.254.254:11434"
+    assert migrated["base_url"] == "http://192.168.1.190:11434"
     assert migrated["models"][0]["id"] == "gemma4:E4B-Q6"
     assert migrated["models"][0]["checked"] is True  # 老配置的模型保留为已勾选
     assert migrated["models"][0]["reasoning_efforts"] == ["off", "on"]

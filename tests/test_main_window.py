@@ -46,7 +46,7 @@ def test_app_icon_exists_and_is_valid_multisize_ico():
     assert ico.format == "ICO"
     assert (32, 32) in sizes and (16, 16) in sizes and (48, 48) in sizes
     # 与网站 favicon 同源（32x32 帧像素一致）
-    favicon = Path(__file__).resolve().parents[1] / "src" / "moeflow_client" / "static" / "web" / "static" / "favicon.png"
+    favicon = Path(r"C:\msr\new-moeflow\frontend-v2\public\static\favicon.png")
     if favicon.is_file():
         src = Image.open(favicon).convert("RGBA")
         frame = ico.ico.getimage((32, 32)).convert("RGBA")

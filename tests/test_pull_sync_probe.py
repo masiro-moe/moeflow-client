@@ -28,6 +28,7 @@ from moeflow_client.config import ServerConfig
 from moeflow_client.db import Database
 from moeflow_client.ids import PREFIX_FILE, PREFIX_PROJECT, PREFIX_SOURCE, PREFIX_TRANSLATION, new_id
 from moeflow_client.upload.journal import JournalStore
+from moeflow_client.upload import pull_sync as ps
 from moeflow_client.upload.pull_sync import PullSyncManager
 from moeflow_client.upload.server import ServerError
 
@@ -195,7 +196,7 @@ def test_probe_unchanged_skips_full_snapshot(tmp_path: Path):
     assert st2["last_full_pull_at"] == st1["last_full_pull_at"]  # 没做全量 → 不变
     assert st2["requests_total"] == r1["requests"] + 1
     assert st2["next_probe_in"] is not None and 0 < st2["next_probe_in"] <= 30000
-    assert st2["full_pull_due"] is False and st2["full_ttl_ms"] == 300000
+    assert st2["full_pull_due"] is False and st2["full_ttl_ms"] == ps.DEFAULT_FULL_TTL_MS
 
     # 第三次：仍不变 → 仍只 1 个探测请求
     remote.calls.clear()
@@ -219,10 +220,13 @@ def test_probe_edit_time_change_triggers_full_pull(tmp_path: Path):
     remote.sources["os1"]["content"] = "线上新原文1"
     remote.trans["os1"]["ot1"]["content"] = "线上新译文1"
     remote.edit_time = "2026-12-28T00:00:05"
+    # 2026-12-30：自动全量最小间隔（默认 60s）——探测到变化也先合并，到点后再全量
+    clock.advance(60000)
     remote.calls.clear()
     r = mgr.pull(pid)
     assert r["ok"] and r["full_pull"] is True and r["probe"] is True and r["probe_changed"] is True
-    assert r["changed"] is True and r["applied"] > 0 and r["requests"] == 7  # 1 探测 + 6 全量
+    # 探测响应复用为全量 project（不再重复 GET project）：1 探测 + 5 全量
+    assert r["changed"] is True and r["applied"] > 0 and r["requests"] == 6, r
     assert len(remote.snapshot_calls()) == 4
     assert db.query_one("SELECT content FROM source WHERE sid = 'os1'")["content"] == "线上新原文1"
     assert db.query_one("SELECT content FROM translation WHERE sid = 'otr1'")["content"] == "线上新译文1"
@@ -249,6 +253,7 @@ def test_probe_counts_or_name_change_triggers_full_pull(tmp_path: Path):
 
     # 仅计数变化（如删除非选定译文/选定变化导致 checked_source_count 变）
     remote.translated_count = 2
+    clock.advance(60000)
     remote.calls.clear()
     r = mgr.pull(pid)
     assert r["full_pull"] is True and r["probe_changed"] is True
@@ -258,6 +263,7 @@ def test_probe_counts_or_name_change_triggers_full_pull(tmp_path: Path):
 
     # 仅项目改名（PUT /v1/projects/<id> 不更新 edit_time，但 name 在 project GET 里 → 纳入指纹）
     remote.name = "线上新名字"
+    clock.advance(60000)
     remote.calls.clear()
     r2 = mgr.pull(pid)
     assert r2["full_pull"] is True and r2["probe_changed"] is True
@@ -424,11 +430,11 @@ def test_intervals_active_inactive_and_big_project(tmp_path: Path):
     assert st["big_project"] is False
     assert st["interval_ms"] == 30000 and st["probe_interval_ms"] == 30000
     assert st["active_probe_interval_ms"] == 8000 and st["inactive_probe_interval_ms"] == 30000
-    assert st["full_ttl_ms"] == 300000
+    assert st["full_ttl_ms"] == ps.DEFAULT_FULL_TTL_MS
     assert st["next_probe_in"] == 30000
     mgr.mark_active(pid, True)
     st_a = mgr.status(pid)
-    assert st_a["active"] is True and st_a["interval_ms"] == 8000 and st_a["full_ttl_ms"] == 60000
+    assert st_a["active"] is True and st_a["interval_ms"] == 8000 and st_a["full_ttl_ms"] == ps.ACTIVE_FULL_TTL_MS
     mgr.mark_active(pid, False)
     assert mgr.status(pid)["interval_ms"] == 30000
 
@@ -441,15 +447,16 @@ def test_intervals_active_inactive_and_big_project(tmp_path: Path):
     st2 = mgr2.status(pid2)
     assert st2["counts"]["files"] == 31 and st2["big_project"] is True
     assert st2["interval_ms"] == 60000  # 非活跃探测 ×2
-    assert st2["full_ttl_ms"] == 600000  # 非活跃全量 TTL ×2
+    assert st2["full_ttl_ms"] == int(ps.DEFAULT_FULL_TTL_MS * ps.BIG_PROJECT_MULTIPLIER)  # 非活跃全量 TTL ×2
     assert st2["active_probe_interval_ms"] == 8000 and st2["inactive_probe_interval_ms"] == 60000
     assert st2["next_probe_in"] == 60000
     mgr2.mark_active(pid2, True)
     st2a = mgr2.status(pid2)
     assert st2a["interval_ms"] == 8000  # 活跃探测不降速（~8s 内发现远端修改）
-    assert st2a["full_ttl_ms"] == 120000  # 活跃全量 TTL ×2（60s→120s）
-    # 活跃大项目：TTL 120s 到期后仍会兜底全量
-    clock2.advance(120001)
+    big_active_ttl = int(ps.ACTIVE_FULL_TTL_MS * ps.BIG_PROJECT_MULTIPLIER)
+    assert st2a["full_ttl_ms"] == big_active_ttl  # 活跃全量 TTL ×2
+    # 活跃大项目：TTL 到期后仍会兜底全量
+    clock2.advance(big_active_ttl + 1)
     mgr2.mark_active(pid2, True)  # 心跳续期（真实环境每 5s 一次；ACTIVE_TTL_MS=20s）
     remote2.calls.clear()
     r2 = mgr2.pull(pid2)
@@ -504,6 +511,7 @@ def test_probe_triggered_full_preserves_lww_time_order(tmp_path: Path):
     remote.trans["os1"]["ot1"]["edit_time"] = "2020-01-01T00:00:00"
     remote.sources["os2"]["content"] = "线上旧写原文2"
     remote.edit_time = "2026-12-28T00:00:09"
+    clock.advance(60000)
     r = mgr.pull(pid)
     assert r["ok"] and r["full_pull"] is True and r["probe_changed"] is True
     assert r["protected"] == 2
@@ -513,6 +521,7 @@ def test_probe_triggered_full_preserves_lww_time_order(tmp_path: Path):
     # 再给线上一个更晚的 translation.edit_time（未来）→ 线上覆盖本地并计 conflict
     remote.trans["os1"]["ot1"]["edit_time"] = "2099-01-01T00:00:00"
     remote.edit_time = "2026-12-28T00:00:10"
+    clock.advance(60000)
     r2 = mgr.pull(pid)
     assert r2["ok"] and r2["full_pull"] is True and r2["changed"] is True
     assert db.query_one("SELECT content, dirty FROM translation WHERE sid = 'otr1'")["content"] == "线上旧写译文1"
@@ -528,7 +537,7 @@ def test_probe_triggered_full_preserves_lww_time_order(tmp_path: Path):
 def test_daemon_probes_until_remote_changes(tmp_path: Path):
     import time as _t
     db, pid, remote = _prepare(tmp_path)
-    mgr = _manager(db, tmp_path, remote, interval_ms=80, active_interval_ms=50, full_ttl_ms=60000, active_full_ttl_ms=60000)
+    mgr = _manager(db, tmp_path, remote, interval_ms=80, active_interval_ms=50, full_ttl_ms=60000, active_full_ttl_ms=60000, min_full_interval_ms=50)
     mgr.start()
     try:
         deadline = _t.time() + 4
@@ -575,7 +584,7 @@ def test_old_state_table_migrated_add_only(tmp_path: Path):
         conn.execute("INSERT INTO pull_sync_state(pid, remote_version, pull_count, last_success_at, counts_json) VALUES (?, 'deadbeef', 7, 1, '{\"files\": 1}')", (pid,))
     mgr = _manager(db, tmp_path, remote, clock=FakeClock())
     cols = {str(r[1]) for r in db.query_all("PRAGMA table_info(pull_sync_state)")}
-    for col in ("probe_fingerprint", "probe_supported", "last_probe_at", "probe_count", "probe_skips", "full_pull_count", "last_full_pull_at", "requests_total"):
+    for col in ("probe_fingerprint", "probe_supported", "last_probe_at", "probe_count", "probe_skips", "full_pull_count", "last_full_pull_at", "requests_total", "failed_full_count", "last_apply_error"):
         assert col in cols, col
     st = mgr.status(pid)
     assert st["pull_count"] == 7 and st["probe_skips"] == 0 and st["full_pull_count"] == 0
@@ -617,7 +626,8 @@ def test_http_status_fields_and_pull_bypasses_probe(tmp_path: Path):
             assert st["bound"] is True
             for key in ("last_probe_at", "probe_fingerprint", "next_probe_in", "full_pull_due", "probe_skips",
                         "probe_count", "full_pull_count", "full_ttl_ms", "big_project", "probe_enabled",
-                        "probe_supported", "requests_total", "last_full_pull_at"):
+                        "probe_supported", "requests_total", "last_full_pull_at", "min_full_interval_ms",
+                        "readonly_mirror", "auto_pull_enabled", "failed_full_count", "last_apply_error"):
                 assert key in d, key
             assert d["probe_supported"] is True and d["full_pull_count"] == 1
             assert st["full_pull_count"] == 1 and st["probe_skips"] == 0 and st["probe_enabled"] is True
@@ -659,11 +669,13 @@ def test_probe_or_full_failure_does_not_advance_fingerprint(tmp_path: Path):
     remote.edit_time = "2026-12-28T00:02:00"
     remote.sources["os1"]["content"] = "失败后重试应拿到"
     remote.fail_sources = True
+    clock.advance(60000)  # 超过全量最小间隔，才真正进入全量
     remote.calls.clear()
     r = mgr.pull(pid)
     assert r["ok"] is False and r["probe"] is True
     st = mgr.status(pid)
     assert st["state"] == "error" and st["full_pull_count"] == 1
+    assert st["failed_full_count"] == 1 and st["last_apply_error"] is None  # 抓取失败（非 apply）
     assert st["probe_fingerprint"] == old_fp  # 没成功全量 → 不推进指纹
     assert st["probe_count"] == 2  # 探测跑过（1 次成功 + 1 次失败后的探测也计 1）
     # 重试：探测仍看到变化 → 全量；成功后应用新内容并推进指纹
@@ -674,6 +686,7 @@ def test_probe_or_full_failure_does_not_advance_fingerprint(tmp_path: Path):
     assert db.query_one("SELECT content FROM source WHERE sid = 'os1'")["content"] == "失败后重试应拿到"
     st2 = mgr.status(pid)
     assert st2["probe_fingerprint"] != old_fp and st2["full_pull_count"] == 2 and st2["state"] == "synced"
+    assert st2["failed_full_count"] == 1  # 成功全量不清历史失败计数
 
 
 # ---------------------------------------------------------------------------
@@ -715,8 +728,9 @@ def test_manual_sync_self_write_echo_deferred_until_quiet(tmp_path: Path):
     r2 = mgr.pull(pid)
     assert r2["self_write_deferred"] is True and mgr.status(pid)["full_pull_count"] == 1
 
-    # 上行静默 ≥ grace（距 sent_at 9s）→ 下一次探测触发全量，吸收期间（可能来自其他端的）真实变化
-    clock.advance(2000)
+    # 上行静默 ≥ grace 且超过全量最小间隔（距上次全量 60s）→ 下一次探测触发全量，
+    # 吸收期间（可能来自其他端的）真实变化
+    clock.advance(53000)
     r3 = mgr.pull(pid)
     assert r3["ok"] and r3["full_pull"] is True and r3["changed"] is True and r3["probe_changed"] is True
     assert r3["self_write_deferred"] is False
@@ -744,6 +758,7 @@ def test_online_outbox_echo_deferred_and_stale_write_not_deferred(tmp_path: Path
         )
     remote.sources["os1"]["content"] = "远端真实变化（旧上行不抑制）"
     remote.edit_time = "2026-12-28T00:04:00"
+    clock.advance(60000)  # 超过全量最小间隔
     r = mgr.pull(pid)
     assert r["full_pull"] is True and r.get("self_write_deferred") is not True and r["probe_changed"] is True
     assert db.query_one("SELECT content FROM source WHERE sid = 'os1'")["content"] == "远端真实变化（旧上行不抑制）"
@@ -764,7 +779,7 @@ def test_online_outbox_echo_deferred_and_stale_write_not_deferred(tmp_path: Path
     assert r2["ok"] and r2["self_write_deferred"] is True and r2["full_pull"] is False
     assert mgr.status(pid)["full_pull_count"] == 2 and mgr.status(pid)["pending_change"] is True
     # grace 过后再拉 → 全量吸收
-    clock.advance(8000)
+    clock.advance(60000)  # 同时超过全量最小间隔
     r3 = mgr.pull(pid)
     assert r3["full_pull"] is True and db.query_one("SELECT content FROM source WHERE sid = 'os1'")["content"] == "自己在线 outbox 的内容"
     assert mgr.status(pid)["full_pull_count"] == 3 and mgr.status(pid)["pending_change"] is False
@@ -784,6 +799,6 @@ def test_self_write_grace_zero_disables_deferral(tmp_path: Path):
         )
     remote.sources["os1"]["content"] = "grace=0 时不抑制"
     remote.edit_time = "2026-12-28T00:05:00"
-    clock.advance(1000)
+    clock.advance(60000)  # 超过全量最小间隔
     r = mgr.pull(pid)
     assert r["full_pull"] is True and r.get("self_write_deferred") is not True and r["changed"] is True

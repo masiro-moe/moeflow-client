@@ -4,7 +4,7 @@
 用户 2026-12-27 23:49：
 「线上项目转本地 则不同步 提示是否删除线上（即完结项目 然后 不用导出下载 但是也要验证二次确认）」
 
-## 线上真实规则（2026-12-27 核实）
+## 线上真实规则（new-moeflow/backend-v1，2026-12-27 核实）
 - ``GET  /v1/projects/<pid>/finish-precheck`` → ``{keep_allowed, keep_default, exported, export_id,
   export_type, export_types_allowed, file_count, total_size_kb, total_bytes, status}``
   （``status``：0=进行中，1=已完结）。

@@ -1,6 +1,6 @@
 """框 CRUD：`/local/v1/workspace/files/{fid}/boxes`。
 
-框模型契约：
+契约（`13-desktop/框模型设计.md` §1.3，已裁决）：
 * `vertices` 归一化扁平 8 浮点 `[l,t, r,t, r,b, l,b]`，值域 0~1，TL→TR→BR→BL
 * 派生锚点 `x = l + (r-l)/2`、`y = t`（框上边中点，服务端语义）
 * 自然键 `(fid, rank)` —— PUT 是"整页替换"语义：同 rank 保持原 `slid`（ID 稳定，

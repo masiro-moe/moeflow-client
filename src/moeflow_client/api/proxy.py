@@ -1,6 +1,6 @@
 """`/api/*` 与 `/storage/*` —— 本地进程**反代线上服务器**（P1）。
 
-双通道设计：
+双通道设计（`13-desktop/客户端技术路线.md` §2.2）：
 
     WebView ← 本地 FastAPI（唯一 origin）
       /local/v1/* → 本地算力 / 离线工作区（P0 已实现，同源，零 CORS）

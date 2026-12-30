@@ -138,7 +138,7 @@ def _combo_payload(text: str) -> list[dict]:
 
 @pytest.fixture()
 def mock_recognize(monkeypatch):
-    """用确定性的假识别器替换 `fonts.recognition.recognize_text`（不依赖旧版 Gakusan 字库 / 慢打分）。"""
+    """用确定性的假识别器替换 `fonts.recognition.recognize_text`（不依赖 F: 字库 / 慢打分）。"""
     calls: list[dict] = []
 
     def fake_recognize(text, image, **kwargs):

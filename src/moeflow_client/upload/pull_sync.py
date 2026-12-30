@@ -47,7 +47,7 @@
 
 ## 性能/实现
 - 线上读取复用 `ServerClient`（server.py，`_request` 带当前 server config 的 token、trust_env=False；`upload_transport` 可注入 mock）。
-- 每个绑定项目每次 pull：GET /v1/projects/{sid}、/targets、/chapters、/files?limit=1000&page=1（分页直到短页），
+- 每个绑定项目每次 pull：GET /v1/projects/{sid}、/targets、/chapters、/files?limit=100&page=1（服务端上限 100，按页直到短页/总数），
   每文件 GET /v1/files/{fid}/sources?target_id=<each target>&paging=false，每 target GET /typeset-fonts?target_id。
 - 逐项目串行（一个 daemon 线程，轮询所有绑定项目）；网络失败不炸线程：记录 last_error、state='error'，按 backoff 重试；
   401/403 记录「无权限/登录过期」并暂停较久（不自动 logout）。
@@ -82,28 +82,42 @@
    - 项目名/简介（不更新 edit_time，但 name/intro 在 project GET 里 → 纳入指纹）。
 
 默认值（可用环境变量覆盖，见模块常量）：
-- 活跃（前端 `POST /sync/active` 心跳，TTL 20s）：探测间隔 8s，全量兜底 TTL 60s；
-- 非活跃：探测间隔 30s，全量兜底 TTL 300s；
-- 大项目（上次快照 files > 30）：非活跃探测间隔 ×2（60s）、全量 TTL ×2（活跃 120s / 非活跃 600s）；
+- 活跃（前端 `POST /sync/active` 心跳，TTL 20s）：探测间隔 8s，全量兜底 TTL 300s；
+- 非活跃：探测间隔 30s，全量兜底 TTL 900s；
+- 大项目（上次快照 files > 30）：非活跃探测间隔 ×2（60s）、全量 TTL ×2（活跃 600s / 非活跃 1800s）；
   活跃探测间隔保持 8s（保证 ~10s 内发现远端修改）。
+- 同一项目自动全量最小间隔 60s（`MOEFLOW_PULL_MIN_FULL_INTERVAL_MS`）：探测到变化但距上次全量不足该值时
+  只记 pending_change、不重拉全量，到点后的下一次探测再拉（多次变更合并为一次全量）。
 - 手动 `POST /sync/pull`：跳过探测、直接拉全量（`probe=False`）；`force=true` 仍额外跳过 cursor 命中判断；
 - 每条 `pull()` 结果记录 `requests`；`pull_sync_state` 记录 `probe_count/probe_skips/full_pull_count/
   last_probe_at/last_full_pull_at/requests_total/probe_fingerprint/probe_supported`，`/sync/status` 的 `down`
   暴露 `last_probe_at/probe_fingerprint/next_probe_in/full_pull_due/probe_skips/full_pull_count/big_project` 等。
 - 环境变量：`MOEFLOW_PULL_PROBE=0` 关闭探测（恢复每轮全量）；`MOEFLOW_PULL_PROBE_INTERVAL_MS`、
   `MOEFLOW_PULL_ACTIVE_PROBE_INTERVAL_MS`、`MOEFLOW_PULL_FULL_TTL_MS`、`MOEFLOW_PULL_ACTIVE_FULL_TTL_MS`、
-  `MOEFLOW_PULL_BIG_FILES`、`MOEFLOW_PULL_BIG_MULTIPLIER`、`MOEFLOW_PULL_SELF_WRITE_GRACE_MS`。
+  `MOEFLOW_PULL_BIG_FILES`、`MOEFLOW_PULL_BIG_MULTIPLIER`、`MOEFLOW_PULL_SELF_WRITE_GRACE_MS`、
+  `MOEFLOW_PULL_MIN_FULL_INTERVAL_MS`。
+
+**只读在线镜像（`online_bridge` 的本地镜像）不再无条件后台轮询（2026-12-30）**：`online_project_map` 中
+`uploaded_local != 1` 且没有上传 journal 的 mirrored 项目（与 `manual_sync._is_readonly_online_mirror` 同口径）
+只在 `POST /sync/active` 心跳标记为活跃（在线工作区打开）时参与自动探测/全量；工作区关闭后不再产生任何
+后台请求。本地上传项目（`uploaded_local=1`）和用户明确开启同步的转换项目不受影响；手动「立即拉取」仍可
+对任意绑定项目按需全量拉取。prepare（`refresh_mirror`）同时补齐 typeset-fonts，因此镜像的字体选择不依赖
+后台 pull。
 
 **自身写入回声抑制（self-write echo grace，默认 8000ms）**：本地人工修改即时上行（manual_sync）或在线镜像
 自动化 outbox（online_outbox）成功后，线上 project.edit_time 也会变；下一次探测看起来像「远端变化」，但其实
 本地数据已经是最新。此时若 `manual_sync_outbox` / `online_outbox` 里该项目最近 8s 内有已发送/待发送/在途记录，
 则**暂缓**这次全量（`self_write_deferred=True`，不推进 probe_fingerprint），等上行静默 ≥ grace 后下一次探测
-再全量（并验证/吸收期间其他端的修改）。持续编辑时回声全量被压到最多每 TTL 一次（活跃 60s / 大项目 120s）；
-代价是「自己持续编辑期间」别人同时做的修改最多延迟到 TTL（暂停编辑 ≥8s 后下一次探测即拉）。设
+再全量（并验证/吸收期间其他端的修改）。持续编辑时回声全量还被 `min_full_interval_ms` 合并，最多每 60s 一次
+（大项目/兜底 TTL 见上）；代价是「自己持续编辑期间」别人同时做的修改最多延迟约 1 个探测周期 + 最小全量间隔。
+设
 `MOEFLOW_PULL_SELF_WRITE_GRACE_MS=0` 可关闭。在线工作区直接经 `/api` 的手工写入不经过 outbox → 不抑制（本地镜像
-确实需要这次全量才能拿到最新数据）。
+确实需要这次全量才能拿到最新数据；仍受最小全量间隔约束，避免每次在线编辑都触发整份全量）。
 
-错误退避：401/403 与网络/5xx 仍 2s→…→30s；400/404/410（如项目已完结/已删除）改为 60s→…→300s，避免反复打无效全量。
+错误退避：401/403 与网络错误仍 2s→…→30s；400/404/410（如项目已完结/已删除）为 60s→…→300s；
+429/5xx 为 60s→…→300s；**apply 失败**（本地写库异常，例如历史 UNIQUE 冲突）为 60s→…→600s，且同一远端
+快照连续 apply 失败 3 次后不再自动重拉全量（保留 last_error；远端指纹变化或手动拉取后重试），避免 cursor
+不推进时反复整份全量。`failed_full_count` / `last_apply_error` 持久化并在 `/sync/status` 暴露。
 """
 from __future__ import annotations
 
@@ -148,6 +162,8 @@ CREATE TABLE IF NOT EXISTS pull_sync_state (
     full_pull_count   INTEGER NOT NULL DEFAULT 0,
     last_full_pull_at INTEGER,
     requests_total    INTEGER NOT NULL DEFAULT 0,
+    failed_full_count INTEGER NOT NULL DEFAULT 0,
+    last_apply_error  TEXT,
     finished          INTEGER NOT NULL DEFAULT 0,
     online_status     INTEGER NOT NULL DEFAULT 0,
     finished_at       INTEGER
@@ -157,9 +173,16 @@ CREATE TABLE IF NOT EXISTS pull_sync_state (
 # 探测间隔（2026-12-28 降载：原 2500/1200 是「每轮全量」的间隔；现在默认是「轻量探测」的间隔）
 DEFAULT_INTERVAL_MS = 30000
 ACTIVE_INTERVAL_MS = 8000
-# 周期兜底全量 TTL（防探测指纹盲区）
-DEFAULT_FULL_TTL_MS = 300000
-ACTIVE_FULL_TTL_MS = 60000
+# 线上列表分页：服务端 APIKIT_PAGINATION_MAX_LIMIT=100（请求 1000 会被截到 100，旧代码按 len<1000
+# 判短页 → >100 文件的项目只同步第一页）。统一 limit=100，按实际返回数/去重/页上限翻页。
+FILES_PAGE_SIZE = 100
+FILES_MAX_PAGES = 500
+# 周期兜底全量 TTL（防探测指纹盲区）。2026-12-30 降频：probe 仍负责发现绝大多数改动，TTL 只兜底
+# typeset/chapter/rename 等 edit_time 盲区；原 300s/60s 在活跃项目上仍产生大量全量。
+DEFAULT_FULL_TTL_MS = 900000
+ACTIVE_FULL_TTL_MS = 300000
+# 同一项目自动全量最小间隔（ms）：探测到变化也先合并，避免持续编辑时每 8s 一次全量；手动/force 不受限。
+DEFAULT_MIN_FULL_INTERVAL_MS = 60000
 # 大项目（上次快照 files > 该值）：非活跃探测间隔与全量 TTL 乘 big_multiplier；活跃只放大全量 TTL
 BIG_PROJECT_FILES = 30
 BIG_PROJECT_MULTIPLIER = 2.0
@@ -170,6 +193,12 @@ DEFAULT_SELF_WRITE_GRACE_MS = 8000
 # 4xx（除 401/403）= 大概率永久错误（如 400 项目已完结 / 404 已删除）：退避 60s 起、封顶 5min，避免反复打无效全量
 CLIENT_ERROR_BACKOFF_MS = 60000
 CLIENT_ERROR_MAX_BACKOFF_MS = 300000
+# 429/5xx：服务端过载或临时故障，退避 60s 起（不沿用 2s 起步），避免失败重试放大
+TRANSIENT_ERROR_BACKOFF_MS = 60000
+# apply 失败（本地 DB 写入异常）：比网络错误退避更久（60s→…→10min）；同一快照连续失败达到阈值后停止自动重拉
+APPLY_ERROR_BACKOFF_MS = 60000
+APPLY_ERROR_MAX_BACKOFF_MS = 600000
+MAX_APPLY_ATTEMPTS = 3
 # task-76：在线项目已完结（status=1）后的低频复查间隔；期间不再拉 files/sources、不再上行
 FINISHED_RECHECK_MS = 10 * 60 * 1000
 
@@ -183,6 +212,8 @@ _PROBE_COLUMNS: dict[str, str] = {
     "full_pull_count": "INTEGER NOT NULL DEFAULT 0",
     "last_full_pull_at": "INTEGER",
     "requests_total": "INTEGER NOT NULL DEFAULT 0",
+    "failed_full_count": "INTEGER NOT NULL DEFAULT 0",
+    "last_apply_error": "TEXT",
     "finished": "INTEGER NOT NULL DEFAULT 0",
     "online_status": "INTEGER NOT NULL DEFAULT 0",
     "finished_at": "INTEGER",
@@ -356,6 +387,7 @@ class PullSyncManager:
         big_multiplier: float | None = None,
         probe: bool | None = None,
         self_write_grace_ms: int | None = None,
+        min_full_interval_ms: int | None = None,
         clock: Callable[[], float] | None = None,
         sleep: Callable[[float], None] | None = None,
         fetch: Callable[[str, str, dict[str, Any] | None, dict[str, Any] | None], Any] | None = None,
@@ -373,6 +405,11 @@ class PullSyncManager:
         self.big_multiplier = float(big_multiplier if big_multiplier is not None else _env_float("MOEFLOW_PULL_BIG_MULTIPLIER", BIG_PROJECT_MULTIPLIER))
         self.probe_enabled = bool(probe) if probe is not None else _env_bool("MOEFLOW_PULL_PROBE", True)
         self.self_write_grace_ms = int(self_write_grace_ms if self_write_grace_ms is not None else _env_int("MOEFLOW_PULL_SELF_WRITE_GRACE_MS", DEFAULT_SELF_WRITE_GRACE_MS))
+        # 2026-12-30：自动全量最小间隔（探测到变化也合并；手动 probe=False / force 不受限）
+        self.min_full_interval_ms = max(
+            0,
+            int(min_full_interval_ms if min_full_interval_ms is not None else _env_int("MOEFLOW_PULL_MIN_FULL_INTERVAL_MS", DEFAULT_MIN_FULL_INTERVAL_MS)),
+        )
         # task-76：线上已完结后的低频复查间隔（默认 10 分钟；force 手动拉取会立即复查）
         self.finished_recheck_ms = int(
             _env_int("MOEFLOW_PULL_FINISHED_RECHECK_MS", FINISHED_RECHECK_MS)
@@ -389,6 +426,11 @@ class PullSyncManager:
         self._next_due: dict[str, int] = {}
         self._errors_backoff: dict[str, int] = {}
         self._pending_change: dict[str, int] = {}
+        # apply 失败计数/失败快照指纹（in-memory；成功全量后清除；同一快照连续失败超过阈值停止自动重试）
+        self._apply_failures: dict[str, int] = {}
+        self._apply_failed_fp: dict[str, str] = {}
+        # 同一项目同一时刻只允许一个 pull（daemon 与手动「立即拉取」并发去重）
+        self._inflight: set[str] = set()
         with self.db.transaction() as conn:
             conn.executescript(TABLE_DDL)
             # 旧库（task-296/300 时建的 pull_sync_state 没有 probe 列）→ add-only 补列
@@ -494,10 +536,74 @@ class PullSyncManager:
             not journal_state or (journal_state not in ("rolled_back",) and (not server_pid or server_pid == sid))
         )
         targets = server_block.get("target_ids") if isinstance(server_block.get("target_ids"), dict) else {}
-        return bound, sid, {"project": project, "targets": {str(k): str(v) for k, v in targets.items()}, "kind": "mirrored", "sync_enabled": bound}
+        return bound, sid, {
+            "project": project, "targets": {str(k): str(v) for k, v in targets.items()},
+            "kind": "mirrored", "sync_enabled": bound, "has_journal": journal is not None,
+        }
+
+    def _is_readonly_online_mirror(
+        self, pid: str, project: dict[str, Any] | None = None, *, has_journal: bool | None = None,
+    ) -> bool:
+        """只读在线镜像判定（不需要 journal 文件本身）：
+
+        mode=mirrored + uploaded_local != 1 + 在 online_project_map 中 + 没有上传 journal。
+        与 ``manual_sync._is_readonly_online_mirror`` 同口径（那里负责禁止上行，这里负责停止后台自动下行）。
+        旧上传项目在 uploaded_local 回填前也已在 map 中，但有成功 journal → 不算只读镜像。
+        """
+        try:
+            row = project if project is not None else self.db.query_one("SELECT * FROM project WHERE pid = ?", (pid,))
+            if row is None:
+                return False
+            row = dict(row)
+            if str(row.get("mode") or "") != "mirrored":
+                return False
+            try:
+                if int(row.get("uploaded_local") or 0) == 1:
+                    return False
+            except (TypeError, ValueError):
+                pass
+            mapped = self.db.query_one("SELECT 1 AS x FROM online_project_map WHERE local_pid = ?", (pid,))
+            if mapped is None:
+                return False
+            if has_journal is None:
+                has_journal = JournalStore(self.data_dir).load(pid) is not None
+            return not bool(has_journal)
+        except Exception:  # noqa: BLE001 - 极旧库/映射表缺失按旧逻辑（不改变既有行为）
+            return False
+
+    def auto_pull_allowed(self, pid: str, project: dict[str, Any] | None = None) -> tuple[bool, str]:
+        """daemon 是否可以对项目做自动探测/全量。返回 (allowed, reason)。
+
+        - 只读在线镜像：仅当在线工作区打开（``POST /sync/active`` 心跳活跃）时允许；关闭后零后台请求。
+        - 本地上传项目 / 有上传 journal 的 mirrored 项目：照常。
+        - 转换项目：只有 sync_enabled=1 才允许（与 bound_projects 一致，双保险）。
+        """
+        try:
+            row = project if project is not None else self.db.query_one("SELECT * FROM project WHERE pid = ?", (pid,))
+            if row is None:
+                return False, "project_missing"
+            row = dict(row)
+            mode = str(row.get("mode") or "")
+            if mode == "local_only" and row.get("origin_online_pid"):
+                if bool(row.get("sync_enabled")):
+                    return True, "converted_enabled"
+                return False, "sync_disabled"
+            if mode == "mirrored" and row.get("sid"):
+                if self._is_readonly_online_mirror(pid, row):
+                    if self._is_active(pid):
+                        return True, "active_mirror"
+                    return False, "mirror_inactive"
+                return True, "bound"
+            return False, "unbound"
+        except Exception:  # noqa: BLE001
+            return False, "error"
 
     def bound_projects(self) -> list[dict[str, Any]]:
-        """参与自动下行轮询的项目：mirrored+sid（绑定）或 转换项目且 sync_enabled=1。"""
+        """绑定到线上的项目：mirrored+sid 或 转换项目且 sync_enabled=1。
+
+        注意：这里仍是「绑定集合」（/sync/status 全量列表、手动 pull_all 用）；daemon 的自动轮询还会经
+        ``auto_pull_allowed`` 过滤——只读在线镜像仅在活跃工作区（_is_active）时参与，关闭后不再后台全量。
+        """
         rows = self.db.query_all("SELECT pid, sid, mode, name FROM project WHERE mode = 'mirrored' AND sid IS NOT NULL AND sid != ''")
         out = [dict(r) for r in rows]
         try:
@@ -600,12 +706,26 @@ class PullSyncManager:
         }
 
     def mark_active(self, pid: str, active: bool = True) -> None:
+        now = self.now()
         with self._lock:
+            was_active = self._is_active(pid)
             if active:
-                self._active[pid] = self.now()
+                self._active[pid] = now
             else:
                 self._active.pop(pid, None)
         if active:
+            # 只读镜像从「关闭」→「工作区打开」：把下一次探测提前到活跃探测间隔内（通常 8s），
+            # 让在线工作区重新打开后尽快恢复实时同步；每 5s 的心跳不会重复提前（仅状态切换时一次）。
+            if not was_active:
+                try:
+                    if self._is_readonly_online_mirror(pid):
+                        cap = now + self._probe_interval_for(True, self._is_big_project(self.state(pid) or {}))
+                        with self._lock:
+                            cur = self._next_due.get(pid)
+                            if cur is None or cur > cap:
+                                self._next_due[pid] = cap
+                except Exception:  # noqa: BLE001 - 调度优化失败不影响正常心跳
+                    logger.debug("mark_active mirror acceleration skipped pid=%s", pid, exc_info=True)
             self._wake_evt.set()
 
     def _is_active(self, pid: str) -> bool:
@@ -717,6 +837,17 @@ class PullSyncManager:
         last_success = row.get("last_success_at")
         _info = _info or {}
         sync_enabled_flag = bool(_info.get("sync_enabled", True)) if bound else False
+        project_row = _info.get("project") if isinstance(_info.get("project"), dict) else None
+        readonly_mirror = bool(bound and self._is_readonly_online_mirror(pid, project_row, has_journal=_info.get("has_journal")))
+        # 与 auto_pull_allowed 同口径，但复用已读到的绑定/活跃状态，避免 700ms 状态轮询重复读 journal/map
+        if not bound:
+            auto_allowed, auto_reason = False, "unbound"
+        elif readonly_mirror:
+            auto_allowed, auto_reason = (True, "active_mirror") if active_now else (False, "mirror_inactive")
+        elif _info.get("kind") == "converted":
+            auto_allowed, auto_reason = (True, "converted_enabled") if sync_enabled_flag else (False, "sync_disabled")
+        else:
+            auto_allowed, auto_reason = True, "bound"
         if not bound:
             state = "unbound"
         elif finished:
@@ -742,6 +873,9 @@ class PullSyncManager:
             "sync_enabled": sync_enabled_flag,
             "binding_kind": _info.get("kind"),
             "origin_online_pid": _info.get("origin_online_pid"),
+            "readonly_mirror": readonly_mirror,
+            "auto_pull_enabled": bool(auto_allowed),
+            "auto_pull_reason": auto_reason,
             "state": state,
             "syncing": state == "syncing",
             "active": active_now,
@@ -750,6 +884,7 @@ class PullSyncManager:
             "active_probe_interval_ms": self._probe_interval_for(True, big),
             "inactive_probe_interval_ms": self._probe_interval_for(False, big),
             "full_ttl_ms": full_ttl,
+            "min_full_interval_ms": self.min_full_interval_ms,
             "big_project": big,
             "probe_enabled": self.probe_enabled,
             "probe_supported": bool(int(row.get("probe_supported") or 0)),
@@ -760,6 +895,11 @@ class PullSyncManager:
             "probe_skips": int(row.get("probe_skips") or 0),
             "full_pull_count": int(row.get("full_pull_count") or 0),
             "requests_total": int(row.get("requests_total") or 0),
+            "failed_full_count": int(row.get("failed_full_count") or 0),
+            "last_apply_error": row.get("last_apply_error") or None,
+            "apply_failures": int(self._apply_failures.get(pid, 0)),
+            "apply_retry_blocked": int(self._apply_failures.get(pid, 0)) >= MAX_APPLY_ATTEMPTS,
+            "inflight": pid in self._inflight,
             "next_probe_in": next_probe_in,
             "full_pull_due": full_pull_due,
             "full_pull_due_in": full_pull_due_in,
@@ -825,19 +965,31 @@ class PullSyncManager:
             proj = {}
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pull-fetch") as ex:
             f_chap = ex.submit(self._get_json, "GET", f"/v1/projects/{sid}/chapters", None, counter)
-            f_files = ex.submit(self._get_json, "GET", f"/v1/projects/{sid}/files", {"page": 1, "limit": 1000}, counter)
+            f_files = ex.submit(self._get_json, "GET", f"/v1/projects/{sid}/files", {"page": 1, "limit": FILES_PAGE_SIZE}, counter)
             ch = f_chap.result()
             batch = f_files.result()
             chapters = ch.get("data") if isinstance(ch, dict) else ch
             chapters = chapters if isinstance(chapters, list) else []
             files: list[dict[str, Any]] = []
+            seen_fids: set[str] = set()
             page = 1
             while isinstance(batch, list) and batch:
-                files.extend([f for f in batch if isinstance(f, dict)])
-                if len(batch) < 1000 or page >= 50:
+                new_count = 0
+                for f in batch:
+                    if not isinstance(f, dict):
+                        continue
+                    ofid = str(f.get("id") or "")
+                    if ofid and ofid in seen_fids:
+                        continue
+                    if ofid:
+                        seen_fids.add(ofid)
+                    files.append(f)
+                    new_count += 1
+                # 短页 / 服务端忽略 page（重复同一页，没有新 id）/ 页上限 → 结束
+                if len(batch) < FILES_PAGE_SIZE or new_count == 0 or page >= FILES_MAX_PAGES:
                     break
                 page += 1
-                batch = self._get_json("GET", f"/v1/projects/{sid}/files", {"page": page, "limit": 1000}, counter)
+                batch = self._get_json("GET", f"/v1/projects/{sid}/files", {"page": page, "limit": FILES_PAGE_SIZE}, counter)
             target_ids = [str(t.get("id") or "") for t in targets if t.get("id")]
             # 每文件 × 每 target 一个 sources 请求任务
             src_futures: dict[tuple[str, str | None], Any] = {}
@@ -1068,67 +1220,89 @@ class PullSyncManager:
                         changes.append({"kind": "translation_updated", "source_id": ls["slid"], "target_language": lang, "translation_id": row["tlid"]})
         # typeset fonts per lang
         for lang, items in norm["typeset"].items():
-            by_source = {}
+            by_source: dict[str, dict[str, Any]] = {}
             for it in items:
                 sid = str(it.get("source_id") or "")
-                by_source[sid] = it
-            # 本地该语言全部 typeset 行（按 source sid）
-            local_tf_rows = db.query_all(
-                "SELECT tf.tlfid, tf.slid, s.sid AS osid, tf.original_text, tf.original_family_key, tf.original_dsig, tf.original_auto, tf.weight, tf.replacement_family_key, tf.replacement_dsig, tf.replacement_weight, tf.replacement_manual, tf.dirty FROM typeset_font tf JOIN source s ON s.slid = tf.slid JOIN file f ON f.fid = s.fid WHERE f.pid = ? AND tf.target_language = ?",
-                (pid, lang),
-            )
-            local_by_osid = {str(r["osid"]): dict(r) for r in local_tf_rows if r["osid"]}
-            for osid, it in by_source.items():
-                ls = local_srcs.get(osid)
-                if ls is None:
-                    continue
-                local = local_by_osid.get(osid)
-                fields = (
-                    _s(it.get("original_text")), it.get("original_family_key"), it.get("original_dsig"), 1 if it.get("original_auto") else 0,
-                    _s(it.get("weight") or "R"), it.get("replacement_family_key"), it.get("replacement_dsig"), it.get("replacement_weight"), 1 if it.get("replacement_manual") else 0,
-                )
-                if local is None:
-                    if not fields[1] and not fields[2] and not fields[5] and not fields[6] and not fields[8]:
+                if sid:
+                    by_source[sid] = it
+            # 2026-12-30 P0：本地 typeset 行以 **本地 slid** 为键（不再用 source.sid）。
+            # 只读镜像 / 转换副本的 source.sid 为 NULL，映射在 online_source_map / online_conv_source_map，
+            # 旧代码只认 s.sid → 已有行被判为不存在 → INSERT 撞 UNIQUE(slid, target_language) → 全量永久失败。
+            # 整段 typeset 应用放在一个写事务里：查询与写入之间不会被本地字体识别/手工设置插入的行打断；
+            # INSERT 仍带 ON CONFLICT(slid, target_language) DO UPDATE ... WHERE dirty=0 兜底旧数据/并发。
+            mapped_local_slids = {str(ls["slid"]) for ls in local_srcs.values() if ls.get("slid")}
+            with db.transaction() as conn:
+                local_tf_rows = conn.execute(
+                    "SELECT tf.tlfid, tf.slid, tf.original_text, tf.original_family_key, tf.original_dsig, tf.original_auto, tf.weight, tf.replacement_family_key, tf.replacement_dsig, tf.replacement_weight, tf.replacement_manual, tf.dirty FROM typeset_font tf JOIN source s ON s.slid = tf.slid JOIN file f ON f.fid = s.fid WHERE f.pid = ? AND tf.target_language = ?",
+                    (pid, lang),
+                ).fetchall()
+                local_by_slid = {str(r["slid"]): dict(r) for r in local_tf_rows}
+                remote_local_slids: set[str] = set()
+                for osid, it in by_source.items():
+                    ls = local_srcs.get(osid)
+                    if ls is None:
                         continue
-                    with db.transaction() as conn:
-                        conn.execute(
-                            "INSERT INTO typeset_font(tlfid, pid, slid, target_language, original_text, original_family_key, original_dsig, original_auto, weight, replacement_family_key, replacement_dsig, replacement_weight, replacement_manual, updated_at, dirty) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
-                            (new_id(PREFIX_TYPESET_FONT), pid, ls["slid"], lang, *fields, ts),
-                        )
-                    stats["typeset_inserted"] += 1
-                    stats["applied"] += 1
-                    stats["changed"] += 1
-                    changes.append({"kind": "typeset_inserted", "source_id": ls["slid"], "target_language": lang})
-                else:
-                    cur = (_s(local.get("original_text")), local.get("original_family_key"), local.get("original_dsig"), 1 if local.get("original_auto") else 0, _s(local.get("weight") or "R"), local.get("replacement_family_key"), local.get("replacement_dsig"), local.get("replacement_weight"), 1 if local.get("replacement_manual") else 0)
-                    if cur != fields:
-                        conflict = bool(int(local.get("dirty") or 0))
-                        if conflict:
-                            stats['protected'] = int(stats.get('protected') or 0) + 1
+                    slid = str(ls["slid"])
+                    remote_local_slids.add(slid)
+                    local = local_by_slid.get(slid)
+                    fields = (
+                        _s(it.get("original_text")), it.get("original_family_key"), it.get("original_dsig"), 1 if it.get("original_auto") else 0,
+                        _s(it.get("weight") or "R"), it.get("replacement_family_key"), it.get("replacement_dsig"), it.get("replacement_weight"), 1 if it.get("replacement_manual") else 0,
+                    )
+                    if local is None:
+                        if not fields[1] and not fields[2] and not fields[5] and not fields[6] and not fields[8]:
                             continue
-                        with db.transaction() as conn:
+                        new_tlfid = new_id(PREFIX_TYPESET_FONT)
+                        cur = conn.execute(
+                            "INSERT INTO typeset_font(tlfid, pid, slid, target_language, original_text, original_family_key, original_dsig, original_auto, weight, replacement_family_key, replacement_dsig, replacement_weight, replacement_manual, updated_at, dirty) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0) "
+                            "ON CONFLICT(slid, target_language) DO UPDATE SET original_text = excluded.original_text, original_family_key = excluded.original_family_key, original_dsig = excluded.original_dsig, original_auto = excluded.original_auto, weight = excluded.weight, replacement_family_key = excluded.replacement_family_key, replacement_dsig = excluded.replacement_dsig, replacement_weight = excluded.replacement_weight, replacement_manual = excluded.replacement_manual, updated_at = excluded.updated_at, dirty = 0 WHERE typeset_font.dirty = 0",
+                            (new_tlfid, pid, slid, lang, *fields, ts),
+                        )
+                        if int(cur.rowcount or 0) <= 0:
+                            # 兜底：同 (slid, lang) 已有 dirty 行（并发/旧数据未被索引命中）→ 保护本地，不中断整次 pull
+                            stats["protected"] = int(stats.get("protected") or 0) + 1
+                            continue
+                        row_now = conn.execute(
+                            "SELECT tlfid FROM typeset_font WHERE slid = ? AND target_language = ?", (slid, lang)
+                        ).fetchone()
+                        if row_now is not None and str(row_now["tlfid"]) == new_tlfid:
+                            stats["typeset_inserted"] += 1
+                            changes.append({"kind": "typeset_inserted", "source_id": slid, "target_language": lang})
+                        else:
+                            # UPSERT 兜底更新了已有行（旧数据/索引缺失）→ 计 updated
+                            stats["typeset_updated"] += 1
+                            changes.append({"kind": "typeset_updated", "source_id": slid, "target_language": lang})
+                        stats["applied"] += 1
+                        stats["changed"] += 1
+                    else:
+                        cur_fields = (_s(local.get("original_text")), local.get("original_family_key"), local.get("original_dsig"), 1 if local.get("original_auto") else 0, _s(local.get("weight") or "R"), local.get("replacement_family_key"), local.get("replacement_dsig"), local.get("replacement_weight"), 1 if local.get("replacement_manual") else 0)
+                        if cur_fields != fields:
+                            conflict = bool(int(local.get("dirty") or 0))
+                            if conflict:
+                                stats['protected'] = int(stats.get('protected') or 0) + 1
+                                continue
                             conn.execute(
                                 "UPDATE typeset_font SET original_text = ?, original_family_key = ?, original_dsig = ?, original_auto = ?, weight = ?, replacement_family_key = ?, replacement_dsig = ?, replacement_weight = ?, replacement_manual = ?, updated_at = ?, dirty = 0 WHERE tlfid = ?",
                                 (*fields, ts, local["tlfid"]),
                             )
-                        stats["typeset_updated"] += 1
-                        stats["applied"] += 1
-                        stats["changed"] += 1
-                        if conflict:
-                            stats["conflicts"] += 1
-                        changes.append({"kind": "typeset_updated", "source_id": ls["slid"], "target_language": lang})
-            # 线上删除了 typeset 行（本地有但线上无，且本地非 dirty）→ 本地删除
-            for osid, local in local_by_osid.items():
-                if osid in by_source:
-                    continue
-                if int(local.get("dirty") or 0):
-                    continue
-                with db.transaction() as conn:
+                            stats["typeset_updated"] += 1
+                            stats["applied"] += 1
+                            stats["changed"] += 1
+                            if conflict:
+                                stats["conflicts"] += 1
+                            changes.append({"kind": "typeset_updated", "source_id": slid, "target_language": lang})
+                # 线上删除了 typeset 行：仅删除「本地 source 映射到线上」且线上已无、本地非 dirty 的行；
+                # 本地独有 source（未映射线上）的 typeset 行保留。
+                for slid, local in local_by_slid.items():
+                    if slid not in mapped_local_slids or slid in remote_local_slids:
+                        continue
+                    if int(local.get("dirty") or 0):
+                        continue
                     conn.execute("DELETE FROM typeset_font WHERE tlfid = ?", (local["tlfid"],))
-                stats["applied"] += 1
-                stats["changed"] += 1
-                stats["typeset_updated"] += 1
-                changes.append({"kind": "typeset_deleted", "target_language": lang})
+                    stats["applied"] += 1
+                    stats["changed"] += 1
+                    stats["typeset_updated"] += 1
+                    changes.append({"kind": "typeset_deleted", "target_language": lang})
         # 线上删除了 source（本地有 sid 但线上无）：仅当本地 non-dirty；删除本地 source（级联译文/字体）
         remote_sids = {rs["id"] for rs in norm["sources"]}
         for osid, ls in local_srcs.items():
@@ -1155,15 +1329,34 @@ class PullSyncManager:
             return self._apply_snapshot_unlocked(pid, norm)
 
     def pull(self, pid: str, *, force: bool = False, probe: bool = True) -> dict[str, Any]:
-        """同步拉取一个绑定项目（同步调用）。
+        """同步拉取一个绑定项目（同步调用）；同一项目并发调用会去重（返回 skipped/in_progress）。
 
         2026-12-28 降载：
           - 默认 probe=True：先 1 个 `GET /v1/projects/<sid>` 探测指纹；没变且未到全量 TTL → **不拉全量**；
             变了 / 到 TTL / 从未全量 / 老服务端不支持探测 → 执行原全量快照 + apply。
           - force=True：跳过探测、跳过 cursor 命中（强制应用、version 必增）。
           - probe=False：跳过探测、直接全量快照（手动「立即拉取」用；cursor 命中仍不应用/不加 version）。
+        2026-12-30 降载：
+          - 自动全量最小间隔 `min_full_interval_ms`：探测到变化但距上次全量不足 → 只记 pending_change、
+            不推进指纹，到点后的下一次探测再拉（多次变更合并为一次全量）；手动 probe=False / force 不受限。
+          - 同一远端快照 apply 连续失败 MAX_APPLY_ATTEMPTS 次后停止自动全量重拉（保留错误；远端变化或手动再试）。
         返回 {ok, changed, applied, conflicts, probe, probe_skipped, full_pull, requests, ...}。
         """
+        with self._lock:
+            if pid in self._inflight:
+                return {
+                    "ok": True, "pid": pid, "bound": True, "skipped": True, "reason": "in_progress",
+                    "state": self._state.get(pid) or "pulling", "changed": False, "applied": 0, "conflicts": 0,
+                    "full_pull": False, "probe": False, "requests": 0, "inflight": True,
+                }
+            self._inflight.add(pid)
+        try:
+            return self._pull_impl(pid, force=force, probe=probe)
+        finally:
+            with self._lock:
+                self._inflight.discard(pid)
+
+    def _pull_impl(self, pid: str, *, force: bool = False, probe: bool = True) -> dict[str, Any]:
         bound, sid, _info = self.is_bound(pid)
         if not bound or not sid:
             return {"ok": False, "pid": pid, "bound": False, "state": "unbound", "changed": False, "applied": 0, "conflicts": 0}
@@ -1223,6 +1416,12 @@ class PullSyncManager:
         probe_ok_at: int | None = None
         probe_changed = False
         full_started = time.monotonic()
+        # 2026-12-30：全量最小间隔 / apply 失败熔断 / 复用探测响应（probe 触发的全量不再重复 GET project）
+        full_attempted = False
+        apply_failed = False
+        attempt_fp = ""
+        probe_project: dict[str, Any] | None = None
+        next_due_override: int | None = None
         result: dict[str, Any] = {"ok": False, "pid": pid, "bound": True, "changed": False, "applied": 0, "conflicts": 0, "force": bool(force), "probe_requested": bool(probe), "self_write_deferred": False}
         try:
             if use_probe:
@@ -1237,6 +1436,13 @@ class PullSyncManager:
                 probe_ok_at = self.now()
                 probe_fp = _probe_fingerprint(proj)
                 probe_supported_now = _probe_supported(proj)
+                probe_project = proj
+                # 远端指纹已变化（不是上次 apply 失败的同一快照）→ 新快照，允许重新尝试 apply
+                failed_fp = self._apply_failed_fp.get(pid) or ""
+                if failed_fp and probe_supported_now and probe_fp != failed_fp:
+                    self._apply_failures.pop(pid, None)
+                    self._apply_failed_fp.pop(pid, None)
+                    failed_fp = ""
                 if probe_supported_now and prev_fp and probe_fp == prev_fp:
                     # 轻量探测命中「无变化」→ 不拉全量，只更新探测/成功时间
                     with self.db.transaction() as conn:
@@ -1252,6 +1458,24 @@ class PullSyncManager:
                     })
                     return result
                 probe_changed = bool(probe_supported_now and prev_fp and probe_fp != prev_fp)
+                # apply 失败熔断：同一远端快照连续 apply 失败达到阈值后，只保留轻量探测（1 请求），
+                # 不再自动重拉整份全量；远端指纹变化（上面已清除失败状态）或手动拉取后再试。
+                if failed_fp and probe_supported_now and probe_fp == failed_fp and int(self._apply_failures.get(pid, 0)) >= MAX_APPLY_ATTEMPTS:
+                    with self.db.transaction() as conn:
+                        conn.execute(
+                            "UPDATE pull_sync_state SET last_probe_at = ?, probe_count = probe_count + 1, pull_count = pull_count + 1, requests_total = requests_total + ? WHERE pid = ?",
+                            (probe_ok_at, counter[0], pid),
+                        )
+                    next_due_override = self.now() + self._probe_interval_for(active, big)
+                    with self._lock:
+                        self._pending_change[pid] = probe_ok_at
+                    result.update({
+                        "ok": True, "probe": True, "probe_changed": bool(probe_changed), "skipped": True, "skipped_full": True,
+                        "apply_retry_blocked": True, "reason": "apply_failed_same_snapshot", "pending_change": True,
+                        "full_pull": False, "remote_cursor": prev_cursor, "probe_fingerprint": prev_fp,
+                        "requests": counter[0], "apply_failures": int(self._apply_failures.get(pid, 0)),
+                    })
+                    return result
                 # 自身写入回声抑制：刚有本地 outbox 上行 → project.edit_time 的变化很可能是自己的回声。
                 # 暂缓全量、不推进 probe_fingerprint；等上行静默 ≥ grace 后的下一次探测再全量（或 TTL 兜底）。
                 if probe_changed and not force and self.self_write_grace_ms > 0:
@@ -1271,12 +1495,64 @@ class PullSyncManager:
                             "self_write_at": self_write_at,
                         })
                         return result
+                # 全量最小间隔：探测已确认有变化，但距上次全量太近 → 合并延迟（不推进 probe_fingerprint，
+                # 到点后的下一次探测再全量）。force / 手动 probe=False 不走这里。
+                full_allowed = bool(force) or last_full <= 0 or (self.now() - last_full >= self.min_full_interval_ms)
+                if not full_allowed:
+                    with self.db.transaction() as conn:
+                        conn.execute(
+                            "UPDATE pull_sync_state SET last_probe_at = ?, probe_count = probe_count + 1, last_error = NULL, pull_count = pull_count + 1, requests_total = requests_total + ? WHERE pid = ?",
+                            (probe_ok_at, counter[0], pid),
+                        )
+                    next_due_override = last_full + self.min_full_interval_ms
+                    with self._lock:
+                        self._pending_change[pid] = probe_ok_at
+                    result.update({
+                        "ok": True, "probe": True, "probe_changed": bool(probe_changed), "probe_skipped": True, "skipped_full": True,
+                        "coalesced": True, "reason": "min_full_interval", "pending_change": True,
+                        "full_pull": False, "remote_cursor": prev_cursor, "probe_fingerprint": prev_fp,
+                        "requests": counter[0], "next_full_allowed_at": next_due_override,
+                    })
+                    return result
             # ---------------- 全量快照（原逻辑） ----------------
+            # 注：老服务端（不支持探测）/ 关闭探测时保持「每轮全量」旧行为（这类服务端/场景很少）；
+            # apply 失败熔断在下面单独生效，不会在 cursor 不推进时无限重拉。
+            # 服务端支持探测时，全量（含 TTL 兜底）也受最小间隔约束（防止 TTL 配得比 min interval 还小）。
+            if probe and not force and probe_supported_prev and last_full > 0 and (self.now() - last_full) < self.min_full_interval_ms:
+                next_due_override = last_full + self.min_full_interval_ms
+                result.update({
+                    "ok": True, "skipped": True, "skipped_full": True, "coalesced": True, "reason": "min_full_interval",
+                    "full_pull": False, "probe": False, "requests": counter[0], "changed": False,
+                    "next_full_allowed_at": next_due_override,
+                })
+                return result
+            full_attempted = True
             # task-76：全量前先看 project.status（1=已完结）→ 直接信息态，避免 files 400
-            proj_meta = self._get_json("GET", f"/v1/projects/{sid}", counter=counter)
+            proj_meta = probe_project if probe_project is not None else self._get_json("GET", f"/v1/projects/{sid}", counter=counter)
             if isinstance(proj_meta, dict) and int(proj_meta.get("status") or 0) == 1:
                 self._mark_finished(pid, sid)
                 return self._finished_result(pid, requests=int(counter[0]))
+            # 同一远端快照连续 apply 失败达到阈值 → 不再自动重拉全量（老服务端/无指纹场景同样熔断）。
+            if probe and not force and int(self._apply_failures.get(pid, 0)) >= MAX_APPLY_ATTEMPTS:
+                failed_fp = self._apply_failed_fp.get(pid) or ""
+                meta_fp = _probe_fingerprint(proj_meta) if isinstance(proj_meta, dict) else ""
+                meta_supported = _probe_supported(proj_meta) if isinstance(proj_meta, dict) else False
+                if not meta_supported or not failed_fp or not meta_fp or meta_fp == failed_fp:
+                    with self.db.transaction() as conn:
+                        conn.execute(
+                            "UPDATE pull_sync_state SET last_pull_at = ?, pull_count = pull_count + 1, requests_total = requests_total + ? WHERE pid = ?",
+                            (self.now(), counter[0], pid),
+                        )
+                    next_due_override = self.now() + self._probe_interval_for(active, big)
+                    result.update({
+                        "ok": True, "skipped": True, "skipped_full": True, "apply_retry_blocked": True,
+                        "reason": "apply_failed_same_snapshot", "full_pull": False, "probe": False,
+                        "requests": counter[0], "changed": False, "remote_cursor": prev_cursor,
+                        "apply_failures": int(self._apply_failures.get(pid, 0)),
+                    })
+                    return result
+                self._apply_failures.pop(pid, None)
+                self._apply_failed_fp.pop(pid, None)
             client = self._client()
             try:
                 targets = client.list_targets(sid) if self._fetch is None else self._http(client, "GET", f"/v1/projects/{sid}/targets")
@@ -1294,6 +1570,7 @@ class PullSyncManager:
             remote_proj = snap.get("project") or {}
             full_fp = _probe_fingerprint(remote_proj)
             full_supported = _probe_supported(remote_proj)
+            attempt_fp = full_fp or prev_fp
             full_at = self.now()
             requests = int(counter[0])
             duration_ms = int((time.monotonic() - full_started) * 1000)
@@ -1305,9 +1582,11 @@ class PullSyncManager:
                 full_stats = {"targets": len(norm["targets"]), "files": len(norm["files"]), "sources": len(norm["sources"]), **probe_meta}
                 with self.db.transaction() as conn:
                     conn.execute(
-                        "UPDATE pull_sync_state SET last_pull_at = ?, last_success_at = ?, last_error = NULL, pull_count = pull_count + 1, full_pull_count = full_pull_count + 1, last_full_pull_at = ?, probe_fingerprint = ?, probe_supported = ?, probe_count = probe_count + ?, last_probe_at = COALESCE(?, last_probe_at), counts_json = ?, stats_json = ?, requests_total = requests_total + ? WHERE pid = ?",
+                        "UPDATE pull_sync_state SET last_pull_at = ?, last_success_at = ?, last_error = NULL, last_apply_error = NULL, pull_count = pull_count + 1, full_pull_count = full_pull_count + 1, last_full_pull_at = ?, probe_fingerprint = ?, probe_supported = ?, probe_count = probe_count + ?, last_probe_at = COALESCE(?, last_probe_at), counts_json = ?, stats_json = ?, requests_total = requests_total + ? WHERE pid = ?",
                         (full_at, full_at, full_at, full_fp, 1 if full_supported else 0, probe_count_inc, probe_ok_at, json.dumps(counts, ensure_ascii=False), json.dumps(full_stats, ensure_ascii=False), requests, pid),
                     )
+                self._apply_failures.pop(pid, None)
+                self._apply_failed_fp.pop(pid, None)
                 with self._lock:
                     self._pending_change.pop(pid, None)
                 result.update({
@@ -1327,9 +1606,11 @@ class PullSyncManager:
                 row0 = conn.execute("SELECT version FROM pull_sync_state WHERE pid = ?", (pid,)).fetchone()
                 ver = int(row0["version"] or 0) if row0 is not None else 0
                 conn.execute(
-                    "UPDATE pull_sync_state SET remote_version = ?, version = ?, pull_count = pull_count + 1, full_pull_count = full_pull_count + 1, last_full_pull_at = ?, probe_fingerprint = ?, probe_supported = ?, probe_count = probe_count + ?, last_probe_at = COALESCE(?, last_probe_at), applied_total = applied_total + ?, lww_conflicts = lww_conflicts + ?, last_pull_at = ?, last_success_at = ?, last_error = NULL, counts_json = ?, stats_json = ?, requests_total = requests_total + ? WHERE pid = ?",
+                    "UPDATE pull_sync_state SET remote_version = ?, version = ?, pull_count = pull_count + 1, full_pull_count = full_pull_count + 1, last_full_pull_at = ?, probe_fingerprint = ?, probe_supported = ?, probe_count = probe_count + ?, last_probe_at = COALESCE(?, last_probe_at), applied_total = applied_total + ?, lww_conflicts = lww_conflicts + ?, last_pull_at = ?, last_success_at = ?, last_error = NULL, last_apply_error = NULL, counts_json = ?, stats_json = ?, requests_total = requests_total + ? WHERE pid = ?",
                     (cursor, ver + 1, full_at, full_fp, 1 if full_supported else 0, probe_count_inc, probe_ok_at, int(stats.get("applied") or 0), conflicts, full_at, full_at, json.dumps(counts, ensure_ascii=False), json.dumps(stat_out, ensure_ascii=False), requests, pid),
                 )
+            self._apply_failures.pop(pid, None)
+            self._apply_failed_fp.pop(pid, None)
             with self._lock:
                 self._pending_change.pop(pid, None)
             result.update({
@@ -1362,34 +1643,53 @@ class PullSyncManager:
             result.update({"ok": False, "error": err, "status": status, "probe": bool(probe_done), "requests": int(counter[0])})
             return result
         except Exception as exc:  # noqa: BLE001
+            apply_failed = bool(self._state.get(pid) == "applying")
             err = f"同步失败：{type(exc).__name__}: {exc}"[:300]
             logger.warning("pull sync failed pid=%s: %s", pid, exc)
-            result.update({"ok": False, "error": err, "status": 0, "probe": bool(probe_done), "requests": int(counter[0])})
+            if apply_failed:
+                self._apply_failures[pid] = int(self._apply_failures.get(pid, 0)) + 1
+                self._apply_failed_fp[pid] = attempt_fp or prev_fp
+            result.update({
+                "ok": False, "error": err, "status": 0, "probe": bool(probe_done), "requests": int(counter[0]),
+                "apply_failed": apply_failed, "failed_full": bool(full_attempted),
+            })
             return result
         finally:
             with self._lock:
                 self._state.pop(pid, None)
             if err is not None:
                 status_code = int(result.get("status") or 0)
-                if status_code in (400, 404, 410):
-                    base, cap = CLIENT_ERROR_BACKOFF_MS, CLIENT_ERROR_MAX_BACKOFF_MS
+                now = self.now()
+                if apply_failed:
+                    # apply 失败（本地写库异常）：60s→120s→240s→480s→600s 封顶；同一快照连续失败 3 次后熔断
+                    exp = max(0, int(self._apply_failures.get(pid, 0)) - 1)
+                    backoff = min(APPLY_ERROR_MAX_BACKOFF_MS, APPLY_ERROR_BACKOFF_MS * (2 ** min(4, exp)))
+                elif status_code in (429, 500, 502, 503, 504):
+                    # 服务端过载/临时故障：60s 起、300s 封顶（不沿用 2s 起步，避免失败重试风暴）
+                    backoff = min(CLIENT_ERROR_MAX_BACKOFF_MS, TRANSIENT_ERROR_BACKOFF_MS * (2 ** min(4, self._errors_backoff.get(pid, 0))))
+                    self._errors_backoff[pid] = self._errors_backoff.get(pid, 0) + 1
+                elif status_code in (400, 404, 410):
+                    backoff = min(CLIENT_ERROR_MAX_BACKOFF_MS, CLIENT_ERROR_BACKOFF_MS * (2 ** min(4, self._errors_backoff.get(pid, 0))))
+                    self._errors_backoff[pid] = self._errors_backoff.get(pid, 0) + 1
                 else:
-                    base, cap = 2000, MAX_RETRY_MS
-                backoff = min(cap, base * (2 ** min(4, self._errors_backoff.get(pid, 0))))
-                self._errors_backoff[pid] = self._errors_backoff.get(pid, 0) + 1
-                self._next_due[pid] = self.now() + backoff
+                    backoff = min(MAX_RETRY_MS, 2000 * (2 ** min(4, self._errors_backoff.get(pid, 0))))
+                    self._errors_backoff[pid] = self._errors_backoff.get(pid, 0) + 1
+                self._next_due[pid] = now + backoff
                 try:
                     with self.db.transaction() as conn:
                         # 探测成功但全量失败：记录探测次数/时间，但**不**更新 probe_fingerprint（否则重试会误判「没变化」丢变更）
                         conn.execute(
-                            "UPDATE pull_sync_state SET last_pull_at = ?, last_error = ?, pull_count = pull_count + 1, requests_total = requests_total + ?, probe_count = probe_count + ?, last_probe_at = COALESCE(?, last_probe_at) WHERE pid = ?",
-                            (self.now(), err, int(counter[0]), 1 if probe_done else 0, probe_ok_at, pid),
+                            "UPDATE pull_sync_state SET last_pull_at = ?, last_error = ?, pull_count = pull_count + 1, requests_total = requests_total + ?, probe_count = probe_count + ?, last_probe_at = COALESCE(?, last_probe_at), failed_full_count = failed_full_count + ?, last_apply_error = COALESCE(?, last_apply_error) WHERE pid = ?",
+                            (now, err, int(counter[0]), 1 if probe_done else 0, probe_ok_at, 1 if full_attempted else 0, err if apply_failed else None, pid),
                         )
                 except Exception:  # noqa: BLE001
                     pass
             else:
                 self._errors_backoff.pop(pid, None)
-                if self.is_finished(pid):
+                if next_due_override is not None:
+                    with self._lock:
+                        self._next_due[pid] = int(next_due_override)
+                elif self.is_finished(pid):
                     # task-76：已完结项目低频复查（不按普通探测间隔轮询）
                     self._next_due[pid] = self.now() + self.finished_recheck_ms
                 else:
@@ -1405,11 +1705,21 @@ class PullSyncManager:
         return {"ok": all(i.get("ok") for i in items), "projects": items, "count": len(items)}
 
     def poll_due(self) -> list[dict[str, Any]]:
-        """daemon 一次轮询：到期的绑定项目执行一次「探测→按需全量」。调度（下次探测/兜底 TTL）由 pull() 记入 _next_due。"""
+        """daemon 一次轮询：到期的绑定项目执行一次「探测→按需全量」。调度（下次探测/兜底 TTL）由 pull() 记入 _next_due。
+
+        2026-12-30：只读在线镜像仅在活跃工作区（在线项目打开、心跳）时参与自动轮询；关闭后零后台请求。
+        本地上传项目（uploaded_local=1）/ 有 journal 的绑定 / 已开启同步的转换项目照旧。
+        """
         now = self.now()
         out: list[dict[str, Any]] = []
         for p in self.bound_projects():
             pid = str(p["pid"])
+            allowed, _reason = self.auto_pull_allowed(pid)
+            if not allowed:
+                # 不同只读镜像在非活跃时轮询；但必须把 _next_due 推到未来，否则 _loop_wait_s 会因
+                # 过期 due 每 50ms 空转（不发请求但持续查库）。重新打开工作区时 mark_active 会把 due 提前。
+                self._next_due[pid] = self.now() + max(30000, int(self.interval_ms))
+                continue
             due = self._next_due.get(pid, 0)
             if due and now < due:
                 continue
@@ -1508,6 +1818,8 @@ def pull_sync_status(request: Request, project_id: str | None = Query(default=No
             "finished_message": "在线项目已完结。" if bool(down.get("finished")) else None,
             "sync_enabled": bool(down.get("sync_enabled", True)) if bound else False,
             "binding_kind": down.get("binding_kind"), "origin_online_pid": down.get("origin_online_pid"),
+            "readonly_mirror": down.get("readonly_mirror"),
+            "auto_pull_enabled": down.get("auto_pull_enabled"),
             "down": down, "up": up_status, "binding": up_binding,
             "last_success_at": max(int(down.get("last_success_at") or 0), int((up_status or {}).get("last_success_at") or 0)) or None,
             "manual": up_status, "pending_up": pending_up, "online_outbox": online_outbox_info,
@@ -1522,6 +1834,8 @@ def pull_sync_status(request: Request, project_id: str | None = Query(default=No
             "next_probe_in": down.get("next_probe_in"),
             "big_project": down.get("big_project"),
             "requests_total": down.get("requests_total"),
+            "failed_full_count": down.get("failed_full_count"),
+            "last_apply_error": down.get("last_apply_error"),
         }
     projects = []
     for p in mgr.bound_projects():

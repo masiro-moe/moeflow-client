@@ -1,6 +1,6 @@
 """术语库 → 既有译文的纠正 / 替换（task-48 §4）。
 
-方案：
+方案（评估见 `_ebook_import_shots/REPORT-term-llm-integration.md`）：
 * **plan（只读）**：扫描项目目标语言既有译文（按页内框顺序），对每个已审核术语（source + aliases）：
   - 原文命中且译文已包含 target → 计 `terms_used`，不产生条目；
   - 原文命中但译文未包含 target：

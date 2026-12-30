@@ -37,7 +37,7 @@ from moeflow_client.importing import ImportOutcome
 V1 = "/local/v1"
 TEAM = "local-team"
 EBOOKS = f"{V1}/teams/{TEAM}/ebooks"
-REAL_EPUB = Path(os.environ.get("MOEFLOW_REAL_EPUB", str(Path(__file__).resolve().parent / "fixtures" / "sample.epub")))
+REAL_EPUB = Path(r"C:\msr\epub素材\[ねことうふ] お兄ちゃんはおしまい！： 8.epub")
 
 
 # ---------------------------------------------------------------------------

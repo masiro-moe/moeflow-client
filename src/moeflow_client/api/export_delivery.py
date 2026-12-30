@@ -27,8 +27,10 @@ import binascii
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +71,13 @@ class OpenExportFileIn(BaseModel):
 
     project_id: str = Field(min_length=1, max_length=64)
     output_id: str | None = Field(default=None, max_length=64)
+
+
+class ExtractPsdFolderIn(BaseModel):
+    """把已生成的 PSD ZIP 解到工作区文件夹（自动化「完成后自动导出」的文件夹模式）。"""
+
+    project_id: str = Field(min_length=1, max_length=64)
+    output_id: str = Field(min_length=1, max_length=64)
 
 
 def _safe_component(value: str | None, fallback: str) -> str:
@@ -186,6 +195,64 @@ def _open_file(path: Path) -> tuple[bool, str]:
         return True, ""
     except Exception as exc:  # noqa: BLE001 - 打开失败如实返回，不 500
         return False, f"{type(exc).__name__}: {exc}"
+
+
+def _extract_psd_archive(src: Path, dest_dir: Path) -> int:
+    """把 PSD 导出 ZIP 安全解到 ``dest_dir``（保持 PSD/ + manifest/说明 结构）。
+
+    只接受由本地导出生成的普通文件成员：拒绝绝对路径、``..``、符号链接与加密项；
+    先解到同目录临时目录，成功后再替换目标目录，避免失败留下半个文件夹。
+    返回解出的文件数。
+    """
+    try:
+        archive = zipfile.ZipFile(src, "r")
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise ApiError(422, "PSD_ARCHIVE_INVALID", f"PSD 导出包不是有效 ZIP：{exc}") from exc
+    tmp_dir = dest_dir.parent / f".{dest_dir.name}.tmp"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    count = 0
+    try:
+        with archive:
+            for info in archive.infolist():
+                name = str(info.filename or "").replace("\\", "/")
+                if not name or name.endswith("/"):
+                    continue
+                if name.startswith("/") or re.match(r"^[A-Za-z]:", name):
+                    raise ApiError(422, "PSD_ARCHIVE_INVALID", "PSD 导出包包含非法路径")
+                parts = [part for part in name.split("/") if part not in ("", ".")]
+                if not parts or any(part == ".." for part in parts):
+                    raise ApiError(422, "PSD_ARCHIVE_INVALID", "PSD 导出包包含非法路径")
+                mode = (int(getattr(info, "external_attr", 0) or 0) >> 16) & 0o170000
+                if mode == stat.S_IFLNK:
+                    raise ApiError(422, "PSD_ARCHIVE_INVALID", "PSD 导出包包含符号链接，已拒绝")
+                if int(getattr(info, "flag_bits", 0) or 0) & 0x1:
+                    raise ApiError(422, "PSD_ARCHIVE_INVALID", "PSD 导出包包含加密项，已拒绝")
+                target = (tmp_dir.joinpath(*parts)).resolve()
+                if tmp_dir.resolve() not in target.parents:
+                    raise ApiError(422, "PSD_ARCHIVE_INVALID", "PSD 导出包包含越界路径")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(info, "r") as reader, target.open("wb") as writer:
+                    shutil.copyfileobj(reader, writer)
+                count += 1
+    except ApiError:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+    except Exception as exc:  # noqa: BLE001 - 解压失败统一转成可读错误
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise ApiError(500, "PSD_FOLDER_EXTRACT_FAILED", f"展开 PSD 文件夹失败：{type(exc).__name__}: {exc}") from exc
+    if count == 0:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise ApiError(422, "PSD_ARCHIVE_EMPTY", "PSD 导出包为空，无法展开为文件夹")
+    try:
+        if dest_dir.exists():
+            shutil.rmtree(dest_dir)
+        os.replace(tmp_dir, dest_dir)
+    except OSError as exc:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise ApiError(500, "PSD_FOLDER_EXTRACT_FAILED", f"保存 PSD 文件夹失败：{type(exc).__name__}: {exc}") from exc
+    return count
 
 
 def _workspace_primary_file(storage: StorageManager, project_name: str, row: Any) -> Path | None:
@@ -344,6 +411,82 @@ def save_blob_to_workspace(
         "relative_path": entry["relative_path"],
         "size_kb": entry["size_kb"],
         "files": [entry],
+        "saved_at": now_ms(),
+    }
+
+
+@router.post(
+    "/save-psd-folder",
+    summary="把已生成的 PSD 导出包展开成工作区文件夹 exports/<项目名>/<导出名>/",
+)
+def save_psd_folder_to_workspace(
+    payload: ExtractPsdFolderIn,
+    db: Database = Depends(get_db),
+    storage: StorageManager = Depends(get_storage),
+) -> dict[str, Any]:
+    """自动化「完成后自动导出」的文件夹模式：PSD 导出 ZIP → 工作区文件夹。
+
+    - 仅接受 type=3（PSD）输出；普通 ZIP/文本导出 → 422 ``OUTPUT_NOT_PSD``；
+    - 输出目录 ``<工作区>/exports/<项目名>/<导出文件名去掉 .zip>/``，内含
+      ``PSD/*.psd``、``manifest.json``、``说明.txt``（保持导出包内的相对结构）；
+    - 同键重复导出会整体替换该文件夹；原导出 ZIP 与 output 记录保持不动；
+    - 返回 ``mode='folder'``、``folder_path``、``dir``、``files`` 等，便于自动化条
+      显示文件清单并打开项目导出目录。
+    """
+    project = require_project(db, payload.project_id)
+    pid = str(project["pid"])
+    row = _require_output(db, pid, payload.output_id)
+    try:
+        output_type = int(row["type"])
+    except (KeyError, TypeError, ValueError):
+        output_type = -1
+    if output_type != 3:
+        raise ApiError(
+            422,
+            "OUTPUT_NOT_PSD",
+            "只有 PSD 导出可以展开为文件夹",
+            output_id=str(row["oid"]),
+            type=output_type,
+        )
+    src = _output_file(storage, row)
+    if src.suffix.lower() != ".zip":
+        raise ApiError(422, "PSD_ARCHIVE_INVALID", "PSD 导出文件不是 ZIP 压缩包，无法展开")
+    project_name = str(project["name"] or "未命名项目")
+    export_root = _project_dir(storage, project_name)
+    export_root.mkdir(parents=True, exist_ok=True)
+    stem = src.stem
+    display_stem = Path(str(row["file_name"] or "")).stem or stem
+    folder_name = _safe_component(display_stem, f"{_safe_component(project_name, '项目')} - PSD")
+    dest_dir = (export_root / folder_name).resolve()
+    root = _exports_root(storage)
+    if root not in dest_dir.parents:
+        raise ApiError(400, "EXPORT_DIR_INVALID", "导出目录不合法")
+    count = _extract_psd_archive(src, dest_dir)
+    files: list[dict[str, Any]] = []
+    for file_path in sorted(dest_dir.rglob("*")):
+        if not file_path.is_file():
+            continue
+        rel = str(file_path.relative_to(dest_dir)).replace("\\", "/")
+        kind = "psd" if rel.lower().endswith(".psd") else (
+            "manifest" if rel.lower() == "manifest.json" else (
+                "readme" if rel.startswith("说明") else "file"
+            )
+        )
+        files.append(_file_entry(storage, file_path, kind))
+    folder_rel = str(dest_dir.relative_to(root)).replace("\\", "/")
+    return {
+        "saved": True,
+        "mode": "folder",
+        "project_id": pid,
+        "output_id": str(row["oid"]),
+        "file_name": folder_name,
+        "folder_name": folder_name,
+        "folder_path": str(dest_dir),
+        "path": str(dest_dir),
+        "dir": str(export_root),
+        "relative_path": f"exports/{folder_rel}",
+        "file_count": count,
+        "files": files,
         "saved_at": now_ms(),
     }
 

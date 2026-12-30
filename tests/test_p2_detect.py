@@ -18,8 +18,8 @@ task-215：本地框选从 `comic_det_int8.onnx` 换成 Neko 同款 **RT-DETRv2*
 5. `apply` 支持归一化 vertices 与像素框两种输入，非法几何 422；
 6. 模型/依赖缺失 → 503（不带病假装可用）。
 
-模型：`<repo>\\models\\rtdetr\\detector.onnx`（168MB，需自行下载，见 docs/models/README.md）
-真图：环境变量 `MOEFLOW_DETECT_REAL_PAGES` 指定目录（缺则 skip，不伪造）
+模型：`C:\\msr\\moeflow-client\\models\\rtdetr\\detector.onnx`（168MB）
+真图：`C:\\msr\\nekoneko-v8-30p-bench\\pages\\s01_*.jpg` / `s02_*.jpg`（缺任一个就 skip，不伪造）
 
 运行：.venv\\Scripts\\python.exe -m pytest tests/test_p2_detect.py -v
 （session 加载 ≈1.2s，CPU 全 24 线程单页 ≈0.4~0.75s，本文件约 10~20s）
@@ -64,18 +64,8 @@ from moeflow_client.detect.engine import (
 from moeflow_client.ids import new_ulid
 from moeflow_client.models import canonical_rect_vertices
 
-REAL_DIR = Path(os.environ.get("MOEFLOW_DETECT_REAL_PAGES", str(Path(__file__).resolve().parent / "fixtures" / "detect_pages")))
+REAL_DIR = Path(r"C:\msr\nekoneko-v8-30p-bench\pages")
 API = "/local/v1"
-
-
-def _require_detect_runtime() -> None:
-    """模型/onnxruntime 缺失时跳过依赖真实推理的用例（公开仓库不携带模型）。"""
-    if not default_model_path().is_file():
-        pytest.skip(f"框选模型不存在: {default_model_path()}")
-    try:
-        import onnxruntime  # noqa: F401
-    except Exception as exc:  # pragma: no cover - 环境相关
-        pytest.skip(f"onnxruntime 不可用: {exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -601,7 +591,6 @@ def test_detect_color_page_is_not_skipped_through_api(app, real_pages: list[dict
 
 
 def test_detect_too_small_page_is_skipped_through_api(app):
-    _require_detect_runtime()
     api = Asgi(app)
     pid = create_project(api)
     tiny = Image.new("RGB", (120, 160), (30, 160, 220))
@@ -627,7 +616,6 @@ def test_detect_requires_file_id(app):
 
 
 def test_detect_invalid_file_id_is_400(app):
-    _require_detect_runtime()
     api = Asgi(app)
     res = api.post(f"{API}/detect/boxes", json={"file_id": "not-a-local-id"})
     assert res.status_code == 400
@@ -647,7 +635,6 @@ def test_detect_task_not_found_is_404(app):
 
 
 def test_detect_health_reports_model(app):
-    _require_detect_runtime()
     api = Asgi(app)
     body = api.get(f"{API}/detect/health").json()
     assert body["ok"] is True

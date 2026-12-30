@@ -26,6 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from . import APP_NAME, __version__
 from .api import (
     automation,
+    automation_whiten,
     boxes,
     client_data,
     detect,
@@ -193,6 +194,9 @@ def create_app(
             automation_mgr = getattr(app.state, "automation", None)
             if automation_mgr is not None:  # pragma: no cover - 关停路径
                 automation_mgr.shutdown(wait=False)
+                whiten_jobs = getattr(automation_mgr, "whiten_prepare_jobs", None)
+                if whiten_jobs is not None:
+                    whiten_jobs.shutdown(wait=False)
             manual_sync = getattr(app.state, "manual_sync", None)
             if manual_sync is not None:  # pragma: no cover - 关停路径
                 manual_sync.stop(timeout=1.0)
@@ -452,6 +456,8 @@ def create_app(
     app.include_router(limits.router, prefix=API_PREFIX)
     # 本地自动化流水线（task-118；`/automation/options|runs`）
     app.include_router(automation.router, prefix=API_PREFIX)
+    # 自动化涂白/生成式准备（`/automation/whiten/page|prepare|prepare/jobs/...`）
+    app.include_router(automation_whiten.router, prefix=API_PREFIX)
     # 嵌字字体数据集（task-151；`/projects/{pid}/typeset-fonts` GET/PUT，与 web `/v1` 同契约）
     app.include_router(typeset_fonts.router, prefix=API_PREFIX)
     # 本地术语库（task-46）：A/B/C 镜像线上 v1 + D 候选 + 同步/上下文/映射/冲突

@@ -557,17 +557,12 @@ def test_runtime_dml_failure_retries_on_cpu_generation(tmp_path: Path, monkeypat
 # ===========================================================================
 # 3. API：GET/PUT 设置 + 持久化 + 回退 + 健康信息
 # ===========================================================================
-def test_api_get_settings_defaults_shape(api: Asgi, app, monkeypatch, tmp_path: Path):
+def test_api_get_settings_defaults_shape(api: Asgi, app, monkeypatch):
     monkeypatch.setattr(
         gs,
         "available_providers",
         lambda: ["DmlExecutionProvider", "CPUExecutionProvider"],
     )
-    # Public repo does not ship model weights: make the R32 DML-compatible model
-    # discoverable with lightweight placeholder files (the API only checks paths/metadata).
-    client_root = tmp_path / "client"
-    _write_models(client_root, base=True, dml=True)
-    monkeypatch.setattr(whiten_generative, "_client_root", lambda: client_root)
     res = api.get("/export-browser/whiten/generative/settings")
     assert res.status_code == 200, res.text
     d = res.json()

@@ -128,6 +128,20 @@ def make_all_zip(pages=(PAGE1, PAGE2)) -> tuple[bytes, dict[str, str]]:
     return buf.getvalue(), sha
 
 
+def make_duplicate_image_zip(pages=(PAGE1, PAGE2)) -> tuple[bytes, dict[str, str]]:
+    """两页使用完全相同原图字节（sha256 相同）的 ALL zip；返回 (bytes, page → 同一 sha)。"""
+    shared = b"\x89PNG\r\n\x1a\nduplicate-image-for-hybrid-ids"
+    digest = hashlib.sha256(shared).hexdigest()
+    sha: dict[str, str] = {}
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name in pages:
+            archive.writestr(f"images/{name}", shared)
+            sha[name] = digest
+        archive.writestr("project.json", json.dumps({"name": "重复原图页测试"}))
+    return buf.getvalue(), sha
+
+
 def zip_entries(data: bytes) -> dict[str, bytes]:
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         return {name: archive.read(name) for name in archive.namelist()}
@@ -403,26 +417,91 @@ def read_manifest(result) -> dict:
 def test_r26_export_option_defaults_aliases_and_cli():
     defaults = psd_export.normalize_psd_export_options(None)
     assert defaults["whitenExportAll"] is True
+    assert defaults["whitenOverlayExportMode"] == "allWithVisibility"
     assert defaults["whitenGenerativeAuto"] is False
 
     snake = psd_export.normalize_psd_export_options(
         {"whiten_export_all": False, "whiten_generative_auto": True}
     )
     assert snake["whitenExportAll"] is False
+    assert snake["whitenOverlayExportMode"] == "visibleOnly"
     assert snake["whitenGenerativeAuto"] is True
+    # R38：新三态字段；旧 whitenExportAll 兼容映射（true→allWithVisibility / false→visibleOnly）
+    assert (
+        psd_export.normalize_psd_export_options({"whitenExportAll": True})[
+            "whitenOverlayExportMode"
+        ]
+        == "allWithVisibility"
+    )
+    assert (
+        psd_export.normalize_psd_export_options({"whitenExportAll": False})[
+            "whitenOverlayExportMode"
+        ]
+        == "visibleOnly"
+    )
+    assert (
+        psd_export.normalize_psd_export_options({"whiten_overlay_export_mode": "all"})[
+            "whitenOverlayExportMode"
+        ]
+        == "all"
+    )
+    assert (
+        psd_export.normalize_psd_export_options({"overlayExportMode": "all"})[
+            "whitenOverlayExportMode"
+        ]
+        == "all"
+    )
+    explicit = psd_export.normalize_psd_export_options(
+        {"whitenOverlayExportMode": "all", "whitenExportAll": False}
+    )
+    assert explicit["whitenOverlayExportMode"] == "all"
+    assert explicit["whitenExportAll"] is True
+    explicit_vis = psd_export.normalize_psd_export_options(
+        {"whitenOverlayExportMode": "visibleOnly", "whitenExportAll": True}
+    )
+    assert explicit_vis["whitenOverlayExportMode"] == "visibleOnly"
+    assert explicit_vis["whitenExportAll"] is False
 
     # 默认值不产生 CLI 参数（旧行为逐项等价）
     assert "--no-whiten-export-all" not in psd_export.build_psd_cli_args(None)
     assert "--no-whiten-export-all" not in psd_export.build_psd_cli_args({"autoWhiten": True})
+    assert "--whiten-overlay-export-mode" not in psd_export.build_psd_cli_args(None)
     # 关闭 → --no-whiten-export-all（即使 autoWhiten=false 也独立生效）
     args = psd_export.build_psd_cli_args({"whitenExportAll": False})
-    assert args == ["--no-whiten-export-all"]
+    assert args == [
+        "--whiten-overlay-export-mode",
+        "visibleOnly",
+        "--no-whiten-export-all",
+    ]
     args = psd_export.build_psd_cli_args({"autoWhiten": True, "whitenExportAll": False})
     assert "--no-whiten-export-all" in args
+    assert "--whiten-overlay-export-mode" in args
+    # R38：三态透传（默认 allWithVisibility 不传；all / visibleOnly 显式传）
+    assert psd_export.build_psd_cli_args(
+        {"whitenOverlayExportMode": "allWithVisibility"}
+    ) == []
+    assert psd_export.build_psd_cli_args({"whitenOverlayExportMode": "all"}) == [
+        "--whiten-overlay-export-mode",
+        "all",
+    ]
+    only_args = psd_export.build_psd_cli_args({"whitenOverlayExportMode": "visibleOnly"})
+    assert only_args == [
+        "--whiten-overlay-export-mode",
+        "visibleOnly",
+        "--no-whiten-export-all",
+    ]
     # whitenGenerativeAuto 只进 manifest/设置，不传给 psd-studio
     assert "--whiten-generative-auto" not in psd_export.build_psd_cli_args(
         {"whitenGenerativeAuto": True}
     )
+
+
+@pytest.mark.parametrize("bad", ["bogus", "all_visible_only", 1, [], {"x": 1}])
+def test_r38_overlay_export_mode_validation(bad):
+    with pytest.raises(psd_export.PsdExportError) as excinfo:
+        psd_export.normalize_psd_export_options({"whitenOverlayExportMode": bad})
+    assert excinfo.value.code == "PSD_OPTIONS_INVALID"
+    assert "whitenOverlayExportMode" in str(excinfo.value)
 
 
 @pytest.mark.parametrize("key", ["whitenExportAll", "whitenGenerativeAuto"])
@@ -499,11 +578,13 @@ def test_state_plan_reaches_cli_with_generative_layers(tmp_path: Path, fake_env)
     ws = manifest["whitenState"]
     assert ws["enabled"] is True and ws["pages"] == 1
     assert ws["exportAll"] is True
+    assert ws["exportMode"] == "allWithVisibility"
     assert ws["generativeLayers"] == 1
     page_state = ws["pageStates"][0]["state"]
     assert page_state["safeLayers"] == 2  # CLI 计划包含全部 Safe 层（顺序/可见性由 psd-builder 应用）
     assert page_state["generativeLayers"] == 1
     assert manifest["options"]["whitenExportAll"] is True
+    assert manifest["options"]["whitenOverlayExportMode"] == "allWithVisibility"
     assert manifest["options"]["whitenGenerativeAuto"] is False
     assert manifest["whitenCache"]["hits"] == 0 and manifest["whitenCache"]["misses"] == 0
 
@@ -524,12 +605,58 @@ def test_whiten_export_all_false_is_passed_to_cli_and_manifest(tmp_path: Path, f
     )
     argv = json.loads(capture.read_text(encoding="utf-8"))["argv"]
     assert "--no-whiten-export-all" in argv
+    assert "--whiten-overlay-export-mode" in argv
+    assert argv[argv.index("--whiten-overlay-export-mode") + 1] == "visibleOnly"
     manifest = read_manifest(result)
     assert manifest["options"]["whitenExportAll"] is False
+    assert manifest["options"]["whitenOverlayExportMode"] == "visibleOnly"
     assert manifest["options"]["whitenGenerativeAuto"] is True
     assert manifest["whitenState"]["exportAll"] is False
+    assert manifest["whitenState"]["exportMode"] == "visibleOnly"
     # 有 state 且只有 1 页有 state：计划只含该页
     assert manifest["whitenState"]["pages"] == 1
+
+
+def test_whiten_overlay_export_mode_all_is_passed_to_cli_and_manifest(
+    tmp_path: Path, fake_env
+):
+    env, capture = fake_env
+    all_zip, sha = make_all_zip()
+    write_state(browser_root(tmp_path), image_sha256=sha[PAGE1])
+    result = run_export(
+        tmp_path,
+        env,
+        options={"autoWhiten": True, "whitenOverlayExportMode": "all"},
+        all_zip=all_zip,
+    )
+    argv = json.loads(capture.read_text(encoding="utf-8"))["argv"]
+    assert argv[argv.index("--whiten-overlay-export-mode") + 1] == "all"
+    assert "--no-whiten-export-all" not in argv
+    manifest = read_manifest(result)
+    assert manifest["options"]["whitenExportAll"] is True
+    assert manifest["options"]["whitenOverlayExportMode"] == "all"
+    assert manifest["whitenState"]["exportAll"] is True
+    assert manifest["whitenState"]["exportMode"] == "all"
+
+
+def test_whiten_overlay_export_mode_all_with_visibility_default_not_passed(
+    tmp_path: Path, fake_env
+):
+    env, capture = fake_env
+    all_zip, sha = make_all_zip()
+    write_state(browser_root(tmp_path), image_sha256=sha[PAGE1])
+    result = run_export(
+        tmp_path,
+        env,
+        options={"autoWhiten": True, "whitenOverlayExportMode": "allWithVisibility"},
+        all_zip=all_zip,
+    )
+    argv = json.loads(capture.read_text(encoding="utf-8"))["argv"]
+    assert "--whiten-overlay-export-mode" not in argv
+    assert "--no-whiten-export-all" not in argv
+    manifest = read_manifest(result)
+    assert manifest["options"]["whitenOverlayExportMode"] == "allWithVisibility"
+    assert manifest["whitenState"]["exportMode"] == "allWithVisibility"
 
 
 # ---------------------------------------------------------------------------
@@ -849,6 +976,99 @@ def test_state_plan_includes_latest_matching_hybrid_layers(tmp_path: Path, fake_
     assert page_state["hybridAvailable"] == 2
     assert page_state["hybridCacheKey"] == new_key
     assert not any("hybrid 层" in w for w in manifest["warnings"])
+
+
+def test_duplicate_image_pages_prefer_same_page_hybrid_cache(tmp_path: Path, fake_env):
+    """Round38 修复：重复原图（sha 相同）时优先同页（projectId/fileId）hybrid 缓存。
+
+    PAGE1 自己的缓存更早、PAGE2 的缓存更晚；旧排序 (created, mtime, idsMatch, key) 会让
+    PAGE1 选中 PAGE2 的方法层（串页）。同页匹配必须优先于时间。
+    """
+    env, capture = fake_env
+    all_zip, sha = make_duplicate_image_zip()
+    root = browser_root(tmp_path)
+    write_state(root, fid="f_dup_a", page_name=PAGE1, image_sha256=sha[PAGE1])
+    write_state(root, fid="f_dup_b", page_name=PAGE2, image_sha256=sha[PAGE2])
+    a_key, b_key = "a" * 64, "b" * 64
+    write_hybrid(
+        root,
+        pid=PID,
+        fid="f_dup_a",
+        image_sha256=sha[PAGE1],
+        key=a_key,
+        created_at="2026-12-29T01:00:00Z",
+        layers=[
+            {
+                **HYBRID_DEFAULT_LAYERS[0],
+                "left": 11,
+                "top": 12,
+                "right": 51,
+                "bottom": 42,
+            }
+        ],
+    )
+    write_hybrid(
+        root,
+        pid=PID,
+        fid="f_dup_b",
+        image_sha256=sha[PAGE2],
+        key=b_key,
+        created_at="2026-12-29T04:00:00Z",
+        layers=[
+            {
+                **HYBRID_DEFAULT_LAYERS[0],
+                "left": 77,
+                "top": 78,
+                "right": 117,
+                "bottom": 108,
+            }
+        ],
+    )
+    result = run_export(tmp_path, env, options={"autoWhiten": True}, all_zip=all_zip)
+    plan = json.loads(capture.read_text(encoding="utf-8"))["state_map"]
+    assert set(plan["pages"]) == {PAGE1, PAGE2}
+    page_a = plan["pages"][PAGE1]
+    page_b = plan["pages"][PAGE2]
+    assert page_a["fileId"] == "f_dup_a" and page_b["fileId"] == "f_dup_b"
+    assert page_a["hybridKey"] == a_key, "较早的 PAGE1 应选自己的同页缓存，不能选到更晚的 PAGE2 缓存"
+    assert page_b["hybridKey"] == b_key
+    assert page_a["hybridLayers"][0]["left"] == 11
+    assert page_b["hybridLayers"][0]["left"] == 77
+    warnings = read_manifest(result)["warnings"]
+    assert not any("没有同页匹配" in w or "回退选择" in w for w in warnings)
+
+
+def test_duplicate_image_page_without_own_cache_falls_back_with_warning(
+    tmp_path: Path, fake_env
+):
+    """同页无 hybrid 缓存时保留旧行为回退（同 sha 最新缓存），但必须 warning 说明可能来自其他页。"""
+    env, capture = fake_env
+    all_zip, sha = make_duplicate_image_zip()
+    root = browser_root(tmp_path)
+    write_state(root, fid="f_dup_a", page_name=PAGE1, image_sha256=sha[PAGE1])
+    write_state(root, fid="f_dup_b", page_name=PAGE2, image_sha256=sha[PAGE2])
+    b_key = "b" * 64
+    write_hybrid(
+        root,
+        pid=PID,
+        fid="f_dup_b",
+        image_sha256=sha[PAGE2],
+        key=b_key,
+        created_at="2026-12-29T04:00:00Z",
+    )
+    result = run_export(tmp_path, env, options={"autoWhiten": True}, all_zip=all_zip)
+    plan = json.loads(capture.read_text(encoding="utf-8"))["state_map"]
+    page_a = plan["pages"][PAGE1]
+    page_b = plan["pages"][PAGE2]
+    assert page_a["hybridKey"] == b_key, "无同页缓存 → 回退旧行为（同 sha 最新缓存）"
+    assert page_b["hybridKey"] == b_key
+    warnings = read_manifest(result)["warnings"]
+    assert any(
+        PAGE1 in w and "没有同页匹配" in w and "回退选择" in w for w in warnings
+    ), f"回退选其它页缓存时应 warning：{warnings}"
+    assert not any(
+        PAGE2 in w and "没有同页匹配" in w for w in warnings
+    ), "PAGE2 有自己的同页缓存，不应出现回退 warning"
 
 
 def test_old_state_without_hybrid_ids_still_gets_hybrid_layers(tmp_path: Path, fake_env):

@@ -1,6 +1,6 @@
 """SQLite 本地库：连接纪律 + schema 版本 + 建表。
 
-设计约定：
+依据 `moeflow-refactor/13-desktop/离线工作区与上传同步.md`：
 * §1.3 —— WAL / `synchronous=NORMAL` / **单写者** / `busy_timeout=5000` /
   `PRAGMA user_version` 作本地 schema 版本；启动 `PRAGMA quick_check`
 * §1.4 / §1.5 —— 表清单与 DDL（镜像层 project/file/source，原生层 image_object）

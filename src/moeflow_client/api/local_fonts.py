@@ -1,7 +1,8 @@
 """客户端本地字库管理（task-164）：`/local/v1` 团队字体库 + 字体替换方案 + 字体目录设置。
 
 对齐 `frontend-v2/src/apis/font.ts` 现有调用（axios 在客户端模式拼 `/local` → `/local/v1/teams/local-team/...`），
-返回形状照 web `/v1`（snake_case，前端 `toLowerCamelCase` 后直接消费）。
+返回形状照 web `/v1`（snake_case，前端 `toLowerCamelCase` 后直接消费）；契约见
+`C:\\msr\\moeflow-refactor\\15-client\\客户端字库管理-契约.md`。
 
 * 本地固定 team = `local-team`、project set = `local-project-set`（`views.LOCAL_TEAM_ID` / `LOCAL_PROJECT_SET_ID`）。
 * 项目集作用域 = **回落本地 team 数据**（同一份字体/方案；项目集字体支持勾选覆盖，默认全选）。

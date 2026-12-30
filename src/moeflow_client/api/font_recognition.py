@@ -162,7 +162,8 @@ def library_index(db: Database, *, kind: int = 1) -> dict[str, dict[str, Any]]:
     """kind=1 原文字体库 → `{family_key: {family, family_ja, font_ids:{weight: fiid}, weights}}`。
 
     识别候选的 `family_key`（`g-otfshingopro` / `g-otfantiquestd` …）与字体库 `family_key` 同口径
-    （`norm_family(family_en)`）；把 Gakusan / Gakusan Kana 导入原文字体库后，候选就能按 key 命中字体库 family。
+    （`norm_family(family_en)`）；导入脚本 `_ocr_perf/font_recognition/import_gakusan_fonts.py`
+    把 Gakusan / Gakusan Kana 录入后，候选就能按 key 命中字体库 family。
 
     task-265：`kind=2` → 备选替换字体库（同样结构；`_attach_library` 两种库都查）。
     """
@@ -597,7 +598,7 @@ def directory_font_catalog(
     - body → group=`library`（整句/正文）；kana_only → group=`library_kana`（假名专用）；
     - `library_kind=0`：非 font_identity 行映射（外部目录候选）；`_attach_library` 会标 in_library=false；
     - 显式目录不存在 / 无可用字体 → `RecognitionError`，message 准确指向该目录并提示可留空用系统字体；
-    - 默认目录不存在/无可识别字体 → 同样给出明确错误（不再回退/检查旧版 Gakusan 目录）。
+    - 默认目录不存在/无可识别字体 → 同样给出明确错误（不再回退/检查 F: Gakusan）。
     """
     if paths is None or explicit is None:
         paths, explicit = _directory_context(db)
@@ -980,7 +981,8 @@ def _attach_library(db: Database, result: dict[str, Any]) -> dict[str, Any]:
                 hint = "候选来自本机字体目录（系统/用户字体目录或字体目录设置），" + hint
         else:
             hint = (
-                "可先将 Gakusan / Gakusan Kana 字库导入原文字体库后重试。"
+                "可运行 `_ocr_perf/font_recognition/import_gakusan_fonts.py --apply` "
+                "把 Gakusan 字库导入原文字体库。"
             )
         missing_text = "、".join(missing_families[:8])
         if len(missing_families) > 8:
@@ -1010,7 +1012,7 @@ def recognition_health(db: Database) -> dict[str, Any]:
     - `directory`：用户显式设置的原文字体目录（目录不存在/无字体 → ok=false + 指向该目录的错误）；
     - `gakusan`：显式设置旧 Gakusan 兼容环境变量（非默认）；
     - `system`：默认系统字体目录 + 存在的当前用户字体目录。
-    默认流程不再检查旧版硬编码的 Gakusan 目录。
+    默认流程不再检查 F: 的 Gakusan 目录。
     """
     try:
         faces, meta = resolve_candidate_pool(db)

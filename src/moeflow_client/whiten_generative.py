@@ -1,6 +1,6 @@
 """R26：生成式涂白层（LaMa-Manga fp16 ONNX；R31 起可按设置选择算力，R32 起可用 DirectML GPU）。
 
-流程：
+流程（契约 §2.2.5；参考 `_round26_work/lama_0005_inpaint.py`）：
 
 1. 目标 = 当前页文本框（`label_key` = `<index>|<group>`，如 `1|框内`）；
 2. 掩膜：框内暗字形连通域（`gray < 100`）→ 白描边 halo 过滤（25×25 膨胀环上

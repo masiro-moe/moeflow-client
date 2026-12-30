@@ -34,12 +34,12 @@
   其它语言（ja/zh-CN/zh-TW/en/空/未知）→ 原 PP-OCRv6 medium rec。rec session / 字表 / worker 池
   按「rec 变体」隔离缓存（`default` / `korean`）；韩语模型缺失 → 明确 `OcrUnavailableError`，
   **不**静默回退 medium（medium 字典无韩文）。`describe()["rec_models"]` 报两套模型状态。
-* 算法参照 PaddleOCR 的公开实现口径（见 `postprocess.py`）。
+* 算法对照 `C:\\msr\\nekoneko-v8-30p-bench\\run_bench.py` L481–693（见 `postprocess.py`）。
 
 模型来源：`PaddlePaddle/PP-OCRv6_medium_det_onnx` / `PaddlePaddle/PP-OCRv6_medium_rec_onnx`
-（Apache-2.0；见 `docs/models/models.json` 与 `docs/models/Apache-2.0.txt`）；
+（Apache-2.0；见 `models/models.json` 与 `models/licenses/Apache-2.0.txt`）；
 韩语 rec：`PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx`（Apache-2.0；见
-`docs/models/korean-ppocrv5-rec-MODEL_CARD.md`）。
+`models/licenses/korean-ppocrv5-rec-MODEL_CARD.md`）。
 模型目录：`MOEFLOW_OCR_MODEL_DIR` → 默认 `<repo>/models/ppocr/medium`（含 `det/inference.onnx`、
 `rec/inference.onnx`、`rec/inference.yml`、`v5/korean-mobile-rec/{inference.onnx,inference.yml}`）。
 """

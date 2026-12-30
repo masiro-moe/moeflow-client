@@ -1,6 +1,6 @@
 """task-65：LLM 打标/翻译序号错配的防呆测试（mock LLM；零外部网络）。
 
-根因：
+根因（详见 `_ebook_import_shots/REPORT-llm-index-errors.md`）：
 * all-off 图片翻译此前只给 bbox 编号，模型会按自己的阅读顺序重编号，或把上下文页
   （k=1 / 前页文本参考）的内容写进当前页框；
 * 响应里重复的 i 此前静默 last-wins，响应不带源文锚点时序号错误无法被见证。

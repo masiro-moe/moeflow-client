@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import io
 import json
-import os
 import socket
 import zipfile
 from pathlib import Path
@@ -27,7 +26,7 @@ from moeflow_client.api import export_browser
 from moeflow_client.app import create_app
 
 V1 = "/local/v1"
-RD = Path(os.environ.get("MOEFLOW_WHITEN_HYBRID_RD_DIR", str(Path(__file__).resolve().parent / "fixtures" / "whiten_hybrid_rd")))
+RD = Path(r"C:\msr\_ui_simplify\whiten_hybrid_rd")
 
 
 class Api:
@@ -434,9 +433,9 @@ def test_r25_hybrid_preview_ignores_texture_auto(api: Api, app):
         assert "textureAuto" not in d["manifest"]["whiten"] and "solidBg" not in d["manifest"]["whiten"]
 
 
-def test_round23_psd_export_with_hybrid_whiten_algorithm_builds_two_layers(api: Api, app):
-    """Round23：导出设置 whitenAlgorithm=hybrid → PSD 实际导出为 2 层涂白
-    （涂白·整泡 hybrid-b 在下 / 涂白·仅文字 hybrid-a/n 在上），且不破坏 Safe 缓存路径。"""
+def test_round38_psd_export_with_hybrid_whiten_algorithm_builds_per_box_layers(api: Api, app):
+    """Round23/Round38：导出设置 whitenAlgorithm=hybrid → PSD 实际导出为逐框独立涂白层
+    （每个接受框一层：整泡 hybrid-b 或仅文字 hybrid-a/n，不跨框合并、不生成空占位层），且不破坏 Safe 缓存路径。"""
     require_node(app)
     fx = make_project(api)
     pid = fx["pid"]
@@ -452,15 +451,31 @@ def test_round23_psd_export_with_hybrid_whiten_algorithm_builds_two_layers(api: 
     ov = page["overlay"]
     assert ov["algorithm"] == "hybrid" and ov["engine"] == "hybrid"
     assert ov["previewAlgorithm"] == "hybrid" and ov["version"] == "whiten-hybrid-v3"
-    assert ov["whitenLayerCount"] == 2
-    expected_names = ["涂白·整泡（hybrid-b）", "涂白·仅文字（hybrid-a/n）"]
+    # 样本只有 1 个框（B+ 接受整泡）→ 只写 1 个整泡层；旧行为会额外写一个空的仅文字占位层
+    assert ov["whitenLayerCount"] == 1
+    assert ov["layerMode"] == "singleGroup"
+    assert ov["layerStructure"] == "singleGroupByBox"
+    expected_names = ["涂白·整泡（hybrid-b）"]
     assert ov["layerNames"] == expected_names
     assert [layer["name"] for layer in ov["layers"]] == expected_names
-    assert [layer["kind"] for layer in ov["layers"]] == ["b", "an"]
+    assert [layer["kind"] for layer in ov["layers"]] == ["b"]
     assert ov["acceptedBoxes"] >= 1
-    # 合成气泡样本：B+ 命中整泡层；没有 A/N 命中 → 仍保留空透明层（固定 2 层）
+    # 逐框层诊断：每层来自单个框（sourceLayers=1）、非空、带稳定 id/boxId
     assert ov["layers"][0]["empty"] is False and ov["layers"][0]["maskPx"] > 0
-    assert ov["layers"][1]["empty"] is True and ov["layers"][1]["maskPx"] == 0
+    assert ov["layers"][0]["sourceLayers"] == 1
+    assert ov["layers"][0]["id"].startswith("hybrid:")
+    assert ov["layers"][0]["boxId"] == "#01"
+    assert ov["layerBoxGroups"] == [
+        {
+            "id": "#01",
+            "index": ov["layers"][0]["index"],
+            "group": ov["layers"][0]["group"],
+            "layerCount": 1,
+            "layerNames": expected_names,
+            "layerIds": [ov["layers"][0]["id"]],
+        }
+    ]
+    assert "涂白·仅文字（hybrid-a/n）" not in ov["layerNames"]
     assert any(b["algorithm"] == "hybrid-b" for b in ov["boxes"])
     # 输出 PSD 真实存在（8BPS）
     psd_names = sorted(n for n in z.namelist() if n.startswith("PSD/") and n.endswith(".psd"))

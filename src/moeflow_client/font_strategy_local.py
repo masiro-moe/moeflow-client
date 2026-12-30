@@ -22,6 +22,9 @@ WEIGHT_ORDER: tuple[str, ...] = ("L", "R", "M", "B", "H")
 DEFAULT_WEIGHT_KEY = "R"
 
 _WEIGHT_ALIASES = {
+    # 特殊后缀（Morisawa 等日文字体的 -KL / DB 变体）
+    "L-KL": "L", "R-KL": "R", "M-KL": "M", "B-KL": "B", "H-KL": "H",
+    "DB": "H", "DB-KL": "H", "EB": "H",
     "L": "L", "LIGHT": "L", "EL": "L", "EXTRALIGHT": "L", "UL": "L", "ULTRALIGHT": "L", "THIN": "L",
     "R": "R", "REGULAR": "R", "NORMAL": "R", "BOOK": "R",
     "M": "M", "MEDIUM": "M", "DMB": "M", "DEMIBOLD": "M", "SEMIBOLD": "M",

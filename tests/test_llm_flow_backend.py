@@ -1,6 +1,6 @@
 """task-311 · LLM 功能翻新后端（P0 + P1 后端）测试。
 
-覆盖：
+覆盖（REPORT-llm-flow-renovation §7）：
 * 统一提示词 composer：BASE+SCHEMA+任务块+契约、变量渲染、未知变量、旧自定义 prompt 整段语义、旧 default_prompts 不变；
 * translate_checks{source,boxes,order} 兼容矩阵（旧 translate_check/reorder_boxes、text_llm 禁用、旧 echo 不变）；
 * 新 op：edit_source / set_position / set_direction / split / merge / add / delete；保留 position_type/text_direction；

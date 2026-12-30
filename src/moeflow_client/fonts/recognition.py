@@ -7,7 +7,7 @@
 候选来源（task-265 + round-32 字体回退修复）：
 - 默认：API 层从「原文字体库 + 备选替换字体库」里能按字体目录定位到的 face 建候选；
   没有可定位的库字体时，从**系统字体目录 + 当前用户字体目录**（用户显式设置原文字体目录时用该目录）
-  扫描并分类成假名专用 / 正文候选，不再要求旧版硬编码的 Gakusan 测试目录存在。
+  扫描并分类成假名专用 / 正文候选，不再要求 F: 的 Gakusan 测试目录存在。
 - 兼容：显式设置 `MOEFLOW_FONT_RECOGNITION_KANJI_DIR` / `..._KANA_DIR` 时，仍可用本模块
   `load_catalog()` 读取旧 Gakusan / Gakusan Kana 双目录（非默认）。
 
@@ -25,7 +25,7 @@
 6. 候选按 family 聚合：同家族取最高分字重；`weight` 归一成界面档位 L/R/M/B/H；
    `weight_raw` 保留原字重名（DB / B-KL / AN M / 34 …）。
 
-限制：
+限制（详见 REPORT-font-recognition.md）：
 - 渲染模板比对依赖原文与画面文字大体一致；错字/漏字会拉低绝对分（逐字取最大 + 取均值，
   比整句模板稳健，但字符数错得多仍会失真）。
 - 画面太小（em < ~14px）、整块旋转（斜排拟声词/特效字）、描边/手写/变形字不在适用范围。
@@ -56,7 +56,7 @@ from PIL import Image, ImageDraw, ImageFont
 # ---------------------------------------------------------------------------
 ENV_KANJI_DIR = "MOEFLOW_FONT_RECOGNITION_KANJI_DIR"
 ENV_KANA_DIR = "MOEFLOW_FONT_RECOGNITION_KANA_DIR"
-#: round-32：**默认不再指向旧版硬编码的 Gakusan / Gakusan Kana 测试目录**。
+#: round-32：**默认不再指向 F: 的 Gakusan / Gakusan Kana 测试目录**。
 #: 旧 Gakusan 双目录只作为显式 opt-in 兼容路径（设置 ENV_KANJI_DIR / ENV_KANA_DIR）。
 #: 这两个常量保留给旧脚本/测试引用：默认空串；进程启动时若已设置环境变量则取其值。
 DEFAULT_KANJI_DIR = os.environ.get(ENV_KANJI_DIR, "")
@@ -76,7 +76,7 @@ LIBRARY_KANA_ONLY_REPLACE_MARGIN = 0.10
 #: task-279：版式类单字假名（つ・ク・り… 与 アンチック/ネオツデイ 这类假名专用字体的「○＋棒/圆圈」构造
 #: 天然相似）上，假名专用分虚高、且它并没有评整句 → 纯假名短框里要让「整句同字体」候选**明显胜出**
 #: 才把它排前面；差别很小（≤ 该值）时仍由假名专用字体领衔（贴合用户「クソッ 是アンチック」的直觉）。
-#: 0.055 的来源（实测数据）：
+#: 0.055 的来源（真实数据，见 REPORT-font-recognition-front-chars.md §4.2/§7）：
 #:   くそっ    楷書 0.7471 − アンチック 0.7165 = 0.0306 → 未达门槛 → 假名专用（アンチック）领衔；
 #:   クリア    フォーク 0.8034 − ネオツデイ 0.7474 = 0.0560 → 达门槛 → 整句同字体领衔（12/13 页回归 9/10）；
 #:   まずいぞ  フォーク 0.7749 − ネオツデイ 0.7014 = 0.0735 → 整句领衔；
@@ -150,9 +150,9 @@ class RecognitionError(Exception):
 def font_dirs() -> tuple[str, str]:
     """(kanji_dir, kana_dir)：**仅**显式环境变量指定的 Gakusan 兼容目录；未设置 → ("", "")。
 
-    round-32：默认字体识别不再读取旧版硬编码的 Gakusan / Gakusan Kana 测试目录。
+    round-32：默认字体识别不再读取 F: 的 Gakusan / Gakusan Kana 测试目录。
     未显式设置这两个环境变量时，API 层会从系统/用户字体目录或用户设置的字体目录构造候选；
-    这里返回空串，避免默认流程检查/报错旧版 Gakusan 目录。
+    这里返回空串，避免默认流程检查/报错 F: 目录。
     """
     kanji = (os.environ.get(ENV_KANJI_DIR) or "").strip()
     kana = (os.environ.get(ENV_KANA_DIR) or "").strip()
@@ -453,7 +453,7 @@ def catalog_health() -> dict[str, Any]:
     """旧 Gakusan 兼容目录状态（不抛异常）。
 
     round-32：只检查**显式 env** 的目录；未设置时返回 ok=false +
-    `FONT_RECOGNITION_GAKUSAN_NOT_CONFIGURED`，不再去检查旧版 Gakusan 目录。API 的
+    `FONT_RECOGNITION_GAKUSAN_NOT_CONFIGURED`，不再去检查 F:。API 的
     `recognition_health()` 在默认模式下会用系统/用户字体目录（或用户设置的字体目录）覆盖此结果。
     """
     kanji_dir, kana_dir = font_dirs()

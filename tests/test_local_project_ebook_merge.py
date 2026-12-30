@@ -23,7 +23,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 from pathlib import Path
 
 import httpx
@@ -55,7 +54,7 @@ from test_local_ebook_import import (  # noqa: E402, F401
 
 V1 = "/local/v1"
 TEAM = "local-team"
-REAL_EPUB = Path(os.environ.get("MOEFLOW_REAL_EPUB", str(Path(__file__).resolve().parent / "fixtures" / "sample.epub")))
+REAL_EPUB = Path(r"C:\msr\epub素材\[ねことうふ] お兄ちゃんはおしまい！： 8.epub")
 
 MESSAGE_MERGE = "导入成功，已合并译文并追加图片"
 MESSAGE_V2 = "导入成功，已追加到项目"

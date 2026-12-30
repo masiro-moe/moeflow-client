@@ -49,7 +49,7 @@ from ..ids import (
     PREFIX_TYPESET_FONT,
     new_id,
 )
-from .online_workspace import OnlineOutboxWorker, OnlineProvider, _worker
+from .online_workspace import OnlineOutboxWorker, OnlineProvider, _worker, fetch_all_online_pages
 
 logger = logging.getLogger("moeflow_client.online_bridge")
 
@@ -238,6 +238,117 @@ def _fetch_online(provider: OnlineProvider, method: str, path: str, body: Any = 
     return provider.request_json(method, path, body)
 
 
+def _typeset_choice_fields(it: dict[str, Any]) -> tuple[Any, ...]:
+    """typeset-fonts item → 本地 typeset_font 字段元组（与 pull_sync 应用顺序一致）。"""
+    return (
+        str(it.get("original_text") or ""), it.get("original_family_key"), it.get("original_dsig"), 1 if it.get("original_auto") else 0,
+        str(it.get("weight") or "R"), it.get("replacement_family_key"), it.get("replacement_dsig"), it.get("replacement_weight"), 1 if it.get("replacement_manual") else 0,
+    )
+
+
+def _typeset_has_choice(fields: tuple[Any, ...]) -> bool:
+    return bool(fields[1] or fields[2] or fields[5] or fields[6] or fields[8])
+
+
+def _mirror_local_source_map(db: Database, local_pid: str) -> dict[str, str]:
+    """online source id → local slid（镜像 online_source_map + 旧式 source.sid 兜底）。"""
+    out: dict[str, str] = {}
+    try:
+        for r in db.query_all(
+            "SELECT m.online_sid AS osid, m.local_slid AS slid FROM online_source_map m "
+            "JOIN source s ON s.slid = m.local_slid JOIN file f ON f.fid = s.fid WHERE f.pid = ?",
+            (local_pid,),
+        ):
+            out[str(r["osid"])] = str(r["slid"])
+    except Exception:  # noqa: BLE001 - 映射表缺失按无映射处理
+        logger.debug("mirror source map(online_source_map) unavailable for %s", local_pid, exc_info=True)
+    try:
+        for r in db.query_all(
+            "SELECT s.sid AS osid, s.slid AS slid FROM source s JOIN file f ON f.fid = s.fid "
+            "WHERE f.pid = ? AND s.sid IS NOT NULL AND s.sid != ''",
+            (local_pid,),
+        ):
+            out.setdefault(str(r["osid"]), str(r["slid"]))
+    except Exception:  # noqa: BLE001
+        logger.debug("mirror source map(source.sid) unavailable for %s", local_pid, exc_info=True)
+    return out
+
+
+def _refresh_mirror_typeset(
+    db: Database, provider: OnlineProvider, online_pid: str, local_pid: str,
+    targets: list[dict[str, Any]], ts: int, counts: dict[str, Any],
+) -> None:
+    """把线上每 target 的 typeset-fonts 刷进只读镜像（dirty=1 本地行保护；非 dirty 更新/删除）。
+
+    pull_sync 的全量也拉 typeset；但只读镜像不再无条件后台轮询后，进入在线项目时的 prepare 也必须补齐
+    远端既有字体选择（本地字体识别/嵌字依赖），否则镜像里的 typeset 只能来自本次会话。每 target 1 个请求；
+    单 target 失败只跳过该 target（老服务端没有该端点也不影响镜像其余数据）。
+    """
+    osid_to_slid = _mirror_local_source_map(db, local_pid)
+    if not osid_to_slid:
+        return
+    for t in targets:
+        tid = str(t.get("id") or "")
+        lang = _online_lang(t)
+        if not tid or not lang:
+            continue
+        try:
+            doc = _fetch_online(provider, "GET", f"/v1/projects/{online_pid}/typeset-fonts?target_id={tid}")
+        except Exception as exc:  # noqa: BLE001 - 字体选择刷新失败不阻塞镜像
+            logger.info("online mirror typeset fonts skipped %s/%s: %s", online_pid, tid, exc)
+            continue
+        items = doc.get("items") if isinstance(doc, dict) else doc
+        if not isinstance(items, list):
+            continue
+        with db.transaction() as conn:
+            local_rows = conn.execute(
+                "SELECT tf.tlfid, tf.slid, tf.original_text, tf.original_family_key, tf.original_dsig, tf.original_auto, tf.weight, tf.replacement_family_key, tf.replacement_dsig, tf.replacement_weight, tf.replacement_manual, tf.dirty FROM typeset_font tf JOIN source s ON s.slid = tf.slid JOIN file f ON f.fid = s.fid WHERE f.pid = ? AND tf.target_language = ?",
+                (local_pid, lang),
+            ).fetchall()
+            local_by_slid = {str(r["slid"]): dict(r) for r in local_rows}
+            remote_slids: set[str] = set()
+            for raw in items:
+                if not isinstance(raw, dict):
+                    continue
+                sid = str(raw.get("source_id") or "")
+                slid = osid_to_slid.get(sid)
+                if not slid:
+                    continue
+                remote_slids.add(slid)
+                fields = _typeset_choice_fields(raw)
+                local = local_by_slid.get(slid)
+                if local is None:
+                    if not _typeset_has_choice(fields):
+                        continue
+                    cur = conn.execute(
+                        "INSERT INTO typeset_font(tlfid, pid, slid, target_language, original_text, original_family_key, original_dsig, original_auto, weight, replacement_family_key, replacement_dsig, replacement_weight, replacement_manual, updated_at, dirty) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0) "
+                        "ON CONFLICT(slid, target_language) DO UPDATE SET original_text = excluded.original_text, original_family_key = excluded.original_family_key, original_dsig = excluded.original_dsig, original_auto = excluded.original_auto, weight = excluded.weight, replacement_family_key = excluded.replacement_family_key, replacement_dsig = excluded.replacement_dsig, replacement_weight = excluded.replacement_weight, replacement_manual = excluded.replacement_manual, updated_at = excluded.updated_at, dirty = 0 WHERE typeset_font.dirty = 0",
+                        (new_id(PREFIX_TYPESET_FONT), local_pid, slid, lang, *fields, ts),
+                    )
+                    if int(cur.rowcount or 0) > 0:
+                        counts["typeset"] = int(counts.get("typeset") or 0) + 1
+                else:
+                    cur_fields = (str(local.get("original_text") or ""), local.get("original_family_key"), local.get("original_dsig"), 1 if local.get("original_auto") else 0, str(local.get("weight") or "R"), local.get("replacement_family_key"), local.get("replacement_dsig"), local.get("replacement_weight"), 1 if local.get("replacement_manual") else 0)
+                    if cur_fields == fields:
+                        continue
+                    if int(local.get("dirty") or 0):
+                        continue  # 本地自动化/手工选择未上推 → 保留本地
+                    conn.execute(
+                        "UPDATE typeset_font SET original_text = ?, original_family_key = ?, original_dsig = ?, original_auto = ?, weight = ?, replacement_family_key = ?, replacement_dsig = ?, replacement_weight = ?, replacement_manual = ?, updated_at = ?, dirty = 0 WHERE tlfid = ?",
+                        (*fields, ts, local["tlfid"]),
+                    )
+                    counts["typeset"] = int(counts.get("typeset") or 0) + 1
+            # 线上已删除：只删除「来源映射到线上」且本地非 dirty 的行；本地独有 source 的行保留
+            mapped_slids = set(osid_to_slid.values())
+            for slid, local in local_by_slid.items():
+                if slid not in mapped_slids or slid in remote_slids:
+                    continue
+                if int(local.get("dirty") or 0):
+                    continue
+                conn.execute("DELETE FROM typeset_font WHERE tlfid = ?", (local["tlfid"],))
+                counts["typeset"] = int(counts.get("typeset") or 0) + 1
+
+
 def _refresh_mirror_unlocked(db: Database, provider: OnlineProvider, storage: Any, online_pid: str, *, with_images: bool = True) -> dict[str, Any]:
     """在线 → 本地只读镜像（幂等、增量）：项目/文件/原文/我的译文/目标语言映射；原图按内容寻址下载。"""
     ensure_tables(db)
@@ -296,12 +407,15 @@ def _refresh_mirror_unlocked(db: Database, provider: OnlineProvider, storage: An
                     (tid, online_pid, lang, ts),
                 )
 
-    # 文件列表（用第一个目标取计数；文件顺序按线上）
+    # 文件列表（用第一个目标取计数；文件顺序按线上）。服务端分页上限 100：按页取全（limit=100），
+    # 不能只取 page=1&limit=1000（服务端截到 100 后旧代码误判为完整列表 → >100 文件的项目缺文件/缺映射）。
     first_tid = str(targets[0]["id"]) if targets else ""
-    q = f"/v1/projects/{online_pid}/files?target_id={first_tid}&limit=1000&page=1" if first_tid else f"/v1/projects/{online_pid}/files?limit=1000&page=1"
-    files = _fetch_online(provider, "GET", q)
-    files = files if isinstance(files, list) else []
-    counts = {"files": 0, "sources": 0, "translations": 0, "images_downloaded": 0, "images_present": 0}
+    files = fetch_all_online_pages(
+        provider,
+        f"/v1/projects/{online_pid}/files",
+        params={"target_id": first_tid} if first_tid else None,
+    )
+    counts = {"files": 0, "sources": 0, "translations": 0, "images_downloaded": 0, "images_present": 0, "typeset": 0}
     for fi, f in enumerate(files):
         online_fid = str(f.get("id") or "")
         if not online_fid:
@@ -482,6 +596,9 @@ def _refresh_mirror_unlocked(db: Database, provider: OnlineProvider, storage: An
                                 (online_tid, local_tlid, tid, ts),
                             )
                         counts["translations"] += 1
+    # 字体选择：每 target 1 个请求；只读镜像不再无条件后台轮询后，prepare 也要补齐 typeset-fonts，
+    # 否则本地字体识别/嵌字在进入项目时看不到远端既有选择（pull 全量也拉，但不能依赖它及时跑）。
+    _refresh_mirror_typeset(db, provider, online_pid, local_pid, targets, ts, counts)
     counts["local_pid"] = local_pid
     counts["online_pid"] = online_pid
     return counts

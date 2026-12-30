@@ -6,7 +6,7 @@
   ttc union；坏文件进 skipped 不 500；非字体文件忽略；按 file 排序；
   缓存（size+mtime_ns；未变不重解析）、改动一个文件只重解析该文件、`?refresh=1` 全量重解析；
   护栏（FONT_SCAN_MAX_FILES / FONT_SCAN_TIME_BUDGET_S）→ truncated；
-  真实字体（可用 MOEFLOW_REAL_FONT_DIR 指定的目录，若存在）names 验证。
+  真实字体（F:\\Font 的 真白萌歌人體/竹體M/角明体M，若存在）names 验证。
  * `GET /local/v1/client/font-directory/fonts/file?file=`：字节一致、Content-Type（ttf/otf/collection）、
   中文/子目录/URL 编码；404；`..`/绝对路径/盘符/反斜杠穿越/符号链接越界 → 403；非字体/缺参 → 400；
   目录不存在 → 404。
@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_v1compat import Api, api, app  # noqa: E402
 from moeflow_client.api import local_fonts  # noqa: E402
 
-FF = os.environ.get("MOEFLOW_REAL_FONT_DIR", str(Path(__file__).resolve().parent / "fixtures" / "real_fonts"))
+FF = "F:\\Font"
 REAL_SAMPLES = ["真白萌歌人體.otf", "真白萌竹體M.otf", "真白萌角明体M.otf"]
 
 
@@ -287,13 +287,13 @@ def test_scan_cache_mtime_size_and_refresh(api: Api, tmp_path: Path, monkeypatch
 
 
 # ===========================================================================
-# 4. 真实字体样例（用户自备目录；不存在则 skip）
+# 4. 真实字体样例（F:\Font 的 3 个真白萌字体；不存在则 skip）
 # ===========================================================================
 def test_scan_real_font_samples_if_available(api: Api, tmp_path: Path):
     src_dir = Path(FF)
     missing = [n for n in REAL_SAMPLES if not (src_dir / n).is_file()]
     if missing:
-        pytest.skip(f"真实字体样例不存在：{missing}")
+        pytest.skip(f"F:\\Font 真字体样例不存在：{missing}")
     d = tmp_path / "real-fonts"
     d.mkdir()
     for name in REAL_SAMPLES:
