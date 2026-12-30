@@ -11,7 +11,7 @@
 
 0.4.2（R32）是 0.4.1 的修正版本，涵盖回滚准入、上传速度、生成式修图 GPU、字体识别默认行为、在线图片/头像、登录身份显示与同步安全修复。
 
-本版本为**源码发布**：仓库与 GitHub 自动生成的源码包**不包含任何模型权重**；完整客户端便携包与模型权重不随 GitHub 发布。GitHub Release 资产仅为**无模型覆盖升级包**（见下文）。
+本版本**代码与 GitHub 自动生成的源码包不包含任何模型权重**。GitHub Release 提供**去模型完整客户端** `MoeFlow-R15-win-x64-nomodels.zip`：含完整便携 runtime、应用、前端与 PSD 工具链，解压即可直接运行，但**不含任何模型权重**（不是覆盖升级包）；含模型的完整便携包仍只通过正式分发渠道提供（见下文）。
 
 ## 0.4.2 主要修复与改进（R32）
 
@@ -60,34 +60,35 @@
 
 ## 模型与 DirectML 兼容模型
 
-- 仓库与 GitHub Release **不包含模型权重**。OCR/框选/原始 LaMa 权重的下载地址、大小、SHA-256 见 [`docs/models/README.md`](models/README.md)，可用 `scripts/download_models.ps1` 下载校验。
-- R32 新增的 `lama-manga_fp16_dml.onnx`（110,404,318 B；SHA-256 `e7aea310ae76374941426b56a51abf18c930d1899be8e8ef3ea717575d008fe3`）是对 fp16 模型做权重不变图变换的兼容版；**官方完整便携包已随附**，不随本仓库或 GitHub Release 分发。
-- 仅从源码运行且没有该文件时，生成式修图自动使用 CPU；需要 GPU 时可运行公开脚本 [`scripts/build_lama_dml.py`](../scripts/build_lama_dml.py) 从已下载的 fp16 模型生成（需 `onnx`；`--verify` 另需 onnxruntime）。详细说明见 [`docs/models/README.md`](models/README.md)。
+- 本仓库与 GitHub Release 的去模型完整版**不包含任何模型权重**。OCR/框选/原始 LaMa 权重的下载地址、大小、SHA-256 见 [`docs/models/README.md`](models/README.md)，可用 `scripts/download_models.ps1` 下载校验；下载后按文档目录结构放到客户端根目录 `models/`。
+- R32 新增的 `lama-manga_fp16_dml.onnx`（110,404,318 B；SHA-256 `e7aea310ae76374941426b56a51abf18c930d1899be8e8ef3ea717575d008fe3`）是对 fp16 模型做权重不变图变换的兼容版；**正式分发渠道的含模型完整包已随附**，不随本仓库或 GitHub Release 分发（GitHub 去模型完整版不含）。
+- 仅从源码运行或使用 GitHub 去模型完整版且没有该文件时，生成式修图自动使用 CPU；需要 GPU 时可运行公开脚本 [`scripts/build_lama_dml.py`](../scripts/build_lama_dml.py) 从已下载的 fp16 模型生成（需 `onnx`；`--verify` 另需 onnxruntime）。详细说明见 [`docs/models/README.md`](models/README.md)。
 
 ## GitHub Release 资产（v0.4.2）
 
-- `MoeFlow-R15-patch-r32-nomodels.zip`：**3,578,131 B**，SHA-256 `55d5881c5936f47bed407074663e6c1ba7bc10be9be37122a4e24474a1c03259`
-  - **0.4.1 → 0.4.2 的无模型覆盖升级包**（v0.4.0 用户请先应用 R31 补丁）。
-  - 包含 `app/`、`BUILD-INFO.json`、`使用说明.txt`、升级说明、`overlay-r32-nomodels-manifest.json` 以及更新后的 LaMa 模型声明；**不含 `models` 权重（*.onnx）、`runtime/`、`tools/`、`data/`**。
-  - 不包含 DirectML 兼容模型：升级后生成式修图默认走 CPU；GPU 需官方完整包或自行用构建脚本生成兼容模型。
+- `MoeFlow-R15-win-x64-nomodels.zip`：**249,552,216 B（238.0 MB）**，SHA-256 `7d4b78102ff2f8822c67e3723b19dfea07163405c838b759b12dc1522709572d`
+  - **v0.4.2 去模型完整客户端**，解压后即可直接运行；**不是仅覆盖升级包**。
+  - 包含完整便携 Python 3.11 runtime 与 site-packages、应用（v0.4.2）、最终 R32 前端 `static/web`（1.2.1）、psd-studio 与 `node.exe`、空 `data/`；解压后 10,086 个文件 / 611.7 MB。双击 `启动 MoeFlow 测试版.cmd` 即可；不需要系统 Python/Node。
+  - **不含任何模型权重（全包无 `.onnx`）**。为满足去模型要求，也剔除了第三方依赖自带的 `.onnx` 资源（PyMuPDF 版面/OCR 资源、onnx/onnxruntime 测试样例）与 psd-studio 第三方 `.map`；MoeFlow 客户端不使用这些第三方可选资源，PDF 导入/渲染、界面与 PSD 导出均已验证正常。详见包内 `使用说明.txt` 与 `BUILD-INFO.json` 的 `excluded.embedded_third_party_model_assets`。
+  - 模型不在包内：OCR / 框选 / 生成式重绘需按 [`docs/models/README.md`](models/README.md) 下载并放到解压目录的 `models/` 后重启，或使用正式分发渠道的**含模型完整包**。R32 的 DirectML 兼容模型也不在包内：CPU 可用；GPU 需自备或按 [`scripts/build_lama_dml.py`](../scripts/build_lama_dml.py) 生成。
+  - 同名 `.sha256` 随 Release 提供；下载后请核对 SHA-256。
 - GitHub 自动生成的 Source code (zip/tar.gz)：源码，不含模型权重。
-- **完整客户端便携包**（约 722.4 MB，含模型与 DML 兼容模型）不随 GitHub 发布；请通过正式分发渠道获取。
+- **含模型完整客户端**（`MoeFlow-R15-win-x64.zip`，约 722.4 MB，含 OCR/框选/LaMa 与 DML 兼容模型）**不随 GitHub 发布**；请通过正式分发渠道获取。**请勿把含模型的完整包上传到公开 Release。**
+- 历史说明：v0.4.2 首次发布的无模型覆盖升级包 `MoeFlow-R15-patch-r32-nomodels.zip` 及其 `.sha256` 已从本 Release 移除，不再作为 GitHub 下载资产；当前 Release 只以去模型完整客户端作为主资产。
 
 ## 验证摘要
 
 - 前端最终构建：全量 Jest **185 suites / 3087 tests passed**；`tsc --noEmit` 122 个既有错误（改动文件新增 0）。
 - 客户端全量 pytest（代码冻结后）：1567 项 = 1558 passed / 8 skipped / 1 timing flake（`test_pull_sync_probe.py::test_daemon_probes_until_remote_changes` 高负载计时抖动，单跑通过）；R32 新增/定向回归（含 manual_sync 只读镜像防护 3 项、P0 网络客户端守卫、上传批量、回滚、代理/前端等）全部通过。
 - 公共仓库内运行：R32 核心测试子集 **64 passed**；扩展套件（字体识别、上传/回滚、手动同步、pull 同步、在线项目映射等）**193 项 0 失败 / 5 skipped**（仅 Windows/真实素材测试按预期 skip）。
+- 去模型完整客户端：`verify_package.py` 全部预期检查通过（`server_python_in_package` / `runtime_self_contained` / `webview_ready` / `fresh_db_empty` / `package_data_empty` / `psd_cli_e2e` / `psd_app_api` / `process_cleanup` / `package_unchanged` / `no_user_data_files` / `launchers_no_abs_source_path` / `no_onnx_model_files` / `no_source_maps` / `no_models_dir` 均为 PASS；`models_available` 与 `models_in_package` 按无模型包预期为 false）；从 zip 解压后再次验证同样通过（启动到 health 2.9–4.4s）；包内 Python 的 PDF 导入/渲染探针通过；全包用户数据/密钥扫描无命中。
 
-## 升级与回退
+## 下载、安装与回退
 
-1. 关闭客户端（包括窗口与本地服务）。
-2. 选择方式：
-   - 已安装 **0.4.1**：解压 `MoeFlow-R15-patch-r32-nomodels.zip` 覆盖到客户端根目录；
-   - **0.4.0**：先应用 R31 无模型升级包，再应用本包；
-   - 全新安装：使用正式分发渠道的完整便携包，或按 [`docs/DEVELOPMENT.md`](DEVELOPMENT.md) 从源码运行并下载模型。
-3. 重新启动；建议保留数据目录备份。
-4. 回退：关闭客户端后，用归档的 0.4.1 完整包重新解压（不删除 `models/runtime/data`），或保留旧 `app/`、`BUILD-INFO.json`、`使用说明.txt` 后再覆盖本包。
+1. 从本 Release 下载 `MoeFlow-R15-win-x64-nomodels.zip` 与 `MoeFlow-R15-win-x64-nomodels.zip.sha256`，核对 SHA-256 后**完整解压**到可写目录（不要在压缩包内直接运行）。
+2. 双击 `启动 MoeFlow 测试版.cmd`。首次启动会初始化空的 `data/`；如需本地 OCR / 框选 / 生成式重绘，按 [`docs/models/README.md`](models/README.md) 下载模型并放到解压目录的 `models/` 后重启（或使用正式分发渠道的含模型完整包）。
+3. 已有 0.4.1 / 0.4.0 用户：建议直接用去模型完整包解压到新目录，保留旧数据目录备份，并在新客户端中继续使用或迁移 `data/`；**不要再用旧客户端 0.4.1 及更早版本打开线上项目**。旧的无模型覆盖升级包已不再随本 Release 提供。
+4. 回退：关闭客户端后切回旧版本目录；回退版本 0.4.1 及更早仍含 `manual_sync` 风险，仅用于离线排查，不要用于线上项目同步。请始终保留数据目录备份。
 
 ## 已知限制
 
@@ -95,4 +96,4 @@
 - 回滚仅限上传成功后 10 分钟窗口且无本地/线上修改；已成功导出或服务端 blocker 也会取消回滚。
 - 若历史设置中显式把原文字体目录指向不存在的路径，仍会提示该目录无效；留空即可使用系统字体目录。
 - 测试/文档/许可仍以各上游声明为准；LaMa-Manga 上游训练数据披露不完整，商业发行前请法务复核。
-- 本仓库为源码发布；可执行包与 tag 未做代码签名/GPG 签名，请只从本仓库与官方 Release 获取。
+- 本仓库以源码为主，并在 GitHub Release 提供去模型完整客户端；可执行包与 tag 均未做代码签名/GPG 签名，请只从本仓库与官方 Release 获取。

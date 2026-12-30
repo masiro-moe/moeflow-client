@@ -5,7 +5,7 @@
 
 [组织 masiro-moe](https://github.com/masiro-moe) · [Releases](https://github.com/masiro-moe/moeflow-client/releases) · [模型下载与许可](docs/models/README.md) · [0.4.2 发布说明](docs/RELEASE-v0.4.2.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
 
-> **本仓库不包含模型权重、用户数据、演示数据、测试用真实页面/字体库或任何密钥。** 客户端源码以 MIT 许可发布；第三方依赖、前端构建产物、字体与模型适用各自许可，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+> **本仓库不包含模型权重、用户数据、演示数据、测试用真实页面/字体库或任何密钥；GitHub Release 提供的去模型完整客户端同样不含模型权重。** 客户端源码以 MIT 许可发布；第三方依赖、前端构建产物、字体与模型适用各自许可，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 >
 > Web 端与后端位于同组织的私有 monorepo [`masiro-moe/moeflow`](https://github.com/masiro-moe/moeflow)（当前为 **private**，访问需组织授权）。本仓库是独立、公开的桌面客户端源码仓库，可离线运行；在线登录/上传/同步需要你自己可访问的 MoeFlow 服务端。
 
@@ -110,7 +110,7 @@ cd ..\..
 
 ## 模型下载与许可（摘要）
 
-模型**不随仓库分发**。完整下载地址、修订、大小、SHA-256、目录结构与校验命令见 **[docs/models/README.md](docs/models/README.md)**；也可直接运行 `.\scripts\download_models.ps1` 下载并校验。**完整客户端便携安装包含上述模型，不随本 GitHub 仓库或 Release 发布**；GitHub Release 上的 0.4.2 升级包同样不含模型权重（见下文“版本、发布与校验”）。
+模型**不随仓库或 GitHub Release 分发**。完整下载地址、修订、大小、SHA-256、目录结构与校验命令见 **[docs/models/README.md](docs/models/README.md)**；也可直接运行 `.\scripts\download_models.ps1` 下载并校验。GitHub Release v0.4.2 提供的是**去模型完整客户端**（含 runtime / 界面 / PSD，可直接解压运行，但不含任何模型权重）；含模型的完整便携包仍只通过正式分发渠道提供。使用 GitHub 去模型完整版时，请把下载好的模型按文档目录结构放到客户端根目录 `models/` 后重启（详见下文“版本、发布与校验”）。
 
 | 模型 | 用途 | 许可 | 上游 |
 | --- | --- | --- | --- |
@@ -123,7 +123,7 @@ cd ..\..
 - 运行时默认在 `<repo>/models/` 查找模型；也可用 `MOEFLOW_DETECT_MODEL`、`MOEFLOW_OCR_MODEL_DIR`、`MOEFLOW_LAMA_MODEL` 覆盖。
 - 许可全文与逐项声明见 [docs/models/THIRD_PARTY_MODEL_NOTICES.md](docs/models/THIRD_PARTY_MODEL_NOTICES.md)。
 
-> **R32 可选 DirectML 兼容模型**：`models/lama-manga/lama-manga_fp16_dml.onnx`（110,404,318 B，SHA-256 `e7aea310ae76374941426b56a51abf18c930d1899be8e8ef3ea717575d008fe3`）是对 fp16 模型做权重不变的图变换版，仅用于让同一权重在 DirectML 上运行。它**不随本仓库 / GitHub Release 分发**；官方完整便携包已随附。仅从源码运行且缺少该文件时，生成式修图自动使用 CPU；如需 GPU，可用 `scripts/build_lama_dml.py` 由已下载的 fp16 模型生成（需 `onnx`，详见 [docs/models/README.md](docs/models/README.md)）。
+> **R32 可选 DirectML 兼容模型**：`models/lama-manga/lama-manga_fp16_dml.onnx`（110,404,318 B，SHA-256 `e7aea310ae76374941426b56a51abf18c930d1899be8e8ef3ea717575d008fe3`）是对 fp16 模型做权重不变的图变换版，仅用于让同一权重在 DirectML 上运行。它**不随本仓库 / GitHub Release 分发**；正式分发渠道的**含模型完整包**已随附，GitHub Release 的**去模型完整版不含任何模型权重**。仅从源码运行或使用去模型完整版且缺少该文件时，生成式修图自动使用 CPU；如需 GPU，可用 `scripts/build_lama_dml.py` 由已下载的 fp16 模型生成（需 `onnx`，详见 [docs/models/README.md](docs/models/README.md)）。
 
 ## 配置与本地数据
 
@@ -222,7 +222,7 @@ npm test
 
 ### 便携打包（维护者）
 
-本公开仓库**不包含**内部便携打包器（会打包 Python/Node 运行时、依赖与可选模型）。如需生成 Windows 便携包，请由维护者使用内部打包工具，并显式排除模型权重（`--without-models`）或单独提供不含模型的 overlay；**不要把模型权重提交到本仓库或 Release 源码包**。
+本公开仓库**不包含**内部便携打包器（会打包 Python/Node 运行时、依赖与可选模型）。维护者使用内部打包工具先以 `--without-models` 生成**去模型完整包**（含 runtime / 界面 / PSD，剔除模型权重与第三方自带的 `.onnx` 资源/source map），再作为 GitHub Release 主资产发布，并附 `.sha256`。旧的覆盖升级包（overlay）只作为内部/历史文件，不再替代完整包；**不要把模型权重提交到本仓库、Release 源码包或公开 Release**。
 
 ## 许可与第三方声明
 
@@ -241,18 +241,20 @@ npm test
 - 当前版本：**0.4.2**（R32 修正版；同日重建，版本号保持 0.4.2）。
 - 发布说明：[docs/RELEASE-v0.4.2.md](docs/RELEASE-v0.4.2.md)；历史版本：[0.4.1 发布说明](docs/RELEASE-v0.4.1.md)；变更记录：[CHANGELOG.md](CHANGELOG.md)。
 - **v0.4.2 Release 资产**：
-  - `MoeFlow-R15-patch-r32-nomodels.zip`（3,578,131 B；SHA-256 `55d5881c5936f47bed407074663e6c1ba7bc10be9be37122a4e24474a1c03259`）—— **0.4.1 → 0.4.2 的无模型覆盖升级包**，适用于已安装 0.4.1 的用户（0.4.0 用户请先应用 R31 补丁）；包内含 `app/`、`BUILD-INFO.json`、`使用说明.txt`、升级说明、`overlay-r32-nomodels-manifest.json` 与更新后的模型声明，**不含 models 权重、runtime、tools、data**。DML 兼容模型不在包内，GPU 需完整包或按 `docs/models/README.md` 自行生成。同名 `.sha256` 随 Release 提供。
-  - GitHub 自动生成的 Source code (zip/tar.gz) 源码包，**不含模型权重**。
-  - **完整客户端便携包** `MoeFlow-R15-win-x64.zip`（约 722.4 MB，含模型与 R32 DML 兼容模型）**不随 GitHub 发布**；如需完整安装包，请通过正式分发渠道获取。**请勿把含模型的完整包上传到公开 Release。**
+  - `MoeFlow-R15-win-x64-nomodels.zip`（**249,552,216 B / 238.0 MB**；SHA-256 `7d4b78102ff2f8822c67e3723b19dfea07163405c838b759b12dc1522709572d`）—— **v0.4.2 去模型完整客户端**，解压后即可直接运行（不是仅覆盖升级包）：含完整便携 Python 3.11 runtime 与 site-packages、应用、最终 R32 前端 `static/web`（1.2.1）、psd-studio 与 `node.exe`、空 `data/`；**不含任何模型权重（无 `.onnx`）**。为满足去模型要求，也剔除了第三方依赖自带的 `.onnx` 资源与 psd-studio 第三方 source map（详见包内 `使用说明.txt`）。解压后双击 `启动 MoeFlow 测试版.cmd`；无需系统 Python/Node。同名 `.sha256` 随 Release 提供。
+  - 模型不在包内：OCR / 框选 / 生成式重绘需按 [docs/models/README.md](docs/models/README.md) 下载并放到解压目录的 `models/`，或使用正式分发渠道的**含模型完整包**。R32 的 DirectML 兼容模型也不在包内：CPU 可用，GPU 需自备或按 `scripts/build_lama_dml.py` 生成。
+  - GitHub 自动生成的 Source code (zip/tar.gz)：源码，**不含模型权重**。
+  - **含模型完整客户端** `MoeFlow-R15-win-x64.zip`（约 722.4 MB，含 OCR/框选/LaMa 与 R32 DML 兼容模型）**不随 GitHub 发布**；请通过正式分发渠道获取。**请勿把含模型的完整包上传到公开 Release。**
+  - 旧的无模型覆盖升级包 `MoeFlow-R15-patch-r32-nomodels.zip` 及其 `.sha256` 已从本 Release 移除，不再作为下载资产。
 - **模型校验**：每个模型的大小与 SHA-256 在 [docs/models/README.md](docs/models/README.md)；`scripts/download_models.ps1` 会自动校验，或使用 `Get-FileHash -Algorithm SHA256` / `sha256sum` 对照。校验失败时不要使用该模型。
-- 本仓库为**源码发布**；当前未对可执行文件签名，GitHub tag 也未做 GPG 签名。请以本仓库与 GitHub Release 页面为准，警惕其他来源的二次打包。
+- 本仓库以**源码**为主，并在 GitHub Release 提供可直接运行的**去模型完整客户端**；当前未对可执行文件签名，GitHub tag 也未做 GPG 签名。请以本仓库与 GitHub Release 页面为准，警惕其他来源的二次打包。
 - 请勿在公开 issue 中粘贴令牌、Cookie、服务器地址、工作区数据或含个人信息的截图。
 
 ## 已知限制与免责声明
 
 - 主要面向 **Windows 10/11 x64**；其他平台未做完整验证（psd-studio CLI 可在 macOS/Linux 运行，但客户端桌面外壳/PSD 自动探测未在此仓库承诺）。
-- **模型与字体不随仓库分发**；未下载模型时，OCR/框选/生成式功能会如实显示不可用。字体识别默认使用系统/用户字体目录，**Gakusan 不是默认依赖**；仅在显式设置旧 Gakusan 兼容环境变量时才需要自备对应字体。
-- **LaMa-Manga 生成式重涂为实验性功能**；DirectML GPU 需要 R32 兼容模型（官方完整包随附，或由 `scripts/build_lama_dml.py` 生成），缺少时 `auto` 使用 CPU，失败也会回退 CPU；低置信度目标需要手动确认掩膜；生成式图层的缓存不随设备/线程变化自动失效。
+- **模型与字体不随仓库分发（GitHub Release 去模型完整版也不含模型）**；未下载模型时，OCR/框选/生成式功能会如实显示不可用。字体识别默认使用系统/用户字体目录，**Gakusan 不是默认依赖**；仅在显式设置旧 Gakusan 兼容环境变量时才需要自备对应字体。
+- **LaMa-Manga 生成式重涂为实验性功能**；DirectML GPU 需要 R32 兼容模型（正式分发渠道的含模型完整包随附；GitHub 去模型完整版不含，或由 `scripts/build_lama_dml.py` 生成），缺少时 `auto` 使用 CPU，失败也会回退 CPU；低置信度目标需要手动确认掩膜；生成式图层的缓存不随设备/线程变化自动失效。
 - **PyMuPDF 为 AGPL-3.0/商业双许可**；商业闭源分发前需要法务评估，或采用不依赖它的替代构建。
 - **前端源码位于私有 monorepo**；本仓库只包含构建产物。若要修改界面，需要 monorepo 访问权限后重新构建并同步 `static/web`。
 - 这是一个持续开发中的客户端，可能包含未完成的边界情况；请保留本地数据备份，重要项目先在副本上验证。
@@ -272,9 +274,9 @@ npm test
 
 **MoeFlow Client** is a local-first manga translation desktop client for Windows (Python/FastAPI + pywebview/WebView2 + a React frontend build). It supports offline projects, image import, box editing, local OCR (PP-OCRv6 + Korean), RT-DETRv2 text detection, local/Ollama/OpenAI-compatible LLM workflows, translation/proofreading/typesetting modes, LabelPlus/ZIP/PSD export, whiten/overlay tools, and optional sync/upload to a configured MoeFlow server. Version **0.4.2** is the R32 fix release of 0.4.1 (same-day rebuilt).
 
-- **Model weights are NOT included.** Download them from the official Hugging Face URLs in [`docs/models/README.md`](docs/models/README.md) and verify SHA-256. RT-DETRv2 / PP-OCR models are Apache-2.0; LaMa-Manga is Apache-2.0 along its ONNX chain with an AnimeMangaInpainting MIT declaration (experimental; training-data provenance needs legal review before commercial use).
+- **Model weights are NOT included in this repository or in the GitHub Release.** The v0.4.2 GitHub Release ships a full, ready-to-run **no-model** Windows client (portable Python runtime, frontend, PSD toolchain) — extract and run; download OCR/detection/generative models from the official Hugging Face URLs in [`docs/models/README.md`](docs/models/README.md), verify SHA-256 and place them under `models/`, or use the official model-inclusive package distributed through official channels. RT-DETRv2 / PP-OCR models are Apache-2.0; LaMa-Manga is Apache-2.0 along its ONNX chain with an AnimeMangaInpainting MIT declaration (experimental; training-data provenance needs legal review before commercial use).
 - **Licensing is mixed**: client code is MIT, psd-studio is ISC, the frontend build is MIT with bundled third-party JS under their own licenses (Font Awesome icons are CC-BY-4.0 AND MIT; the bundled ABeeZee font is OFL-1.1), and **PyMuPDF is AGPL-3.0 or commercial**. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 - The web/backend monorepo [`masiro-moe/moeflow`](https://github.com/masiro-moe/moeflow) is private. This repository can run offline; online sync requires access to a MoeFlow server you configure.
-- This is source software without code-signed binaries. Do not expose the local client port to untrusted networks, and never commit your data directory, tokens, models, or user assets.
+- This repository publishes source; the GitHub Release also provides an unsigned, non-code-signed no-model portable client (the tag is not GPG-signed). Do not expose the local client port to untrusted networks, and never commit your data directory, tokens, models, or user assets.
 
 No warranty; use at your own risk and review third-party / model licenses before redistribution.

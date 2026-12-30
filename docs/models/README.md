@@ -2,7 +2,9 @@
 
 **本仓库不包含模型权重。** 客户端在首次使用 OCR、自动框选或生成式重涂时，需要你从上游官方地址下载模型并放到 `models/` 下。除下方 R32 可选的 DirectML 兼容版（仅图变换、权重不变）外，模型文件均按上游原样使用；各模型的许可证与免责声明见 [`THIRD_PARTY_MODEL_NOTICES.md`](THIRD_PARTY_MODEL_NOTICES.md)。
 
-> **R32 可选 DirectML 兼容模型**：`lama-manga_fp16_dml.onnx` 是对 LaMa-Manga fp16 做**权重不变的图变换**得到的兼容版（仅把 FFC 的 rank-5 MatMul 展平），用于在 DirectML GPU 上运行同一份权重；它不是上游原样文件，本仓库不随附权重，官方完整便携包已包含。仅从源码运行时，可用 [`scripts/build_lama_dml.py`](../../scripts/build_lama_dml.py) 从已下载的 fp16 模型生成（需 `pip install onnx`；`--verify` 另需 onnxruntime）。没有该兼容模型时，生成式修图自动使用 CPU。
+> **使用 GitHub Release 的去模型完整客户端**：包内已含运行环境、界面与 PSD 工具链，但**不含任何模型权重**；请按本文下载模型并放到其 `models/` 目录后重启，或使用正式分发渠道的含模型完整包。
+
+> **R32 可选 DirectML 兼容模型**：`lama-manga_fp16_dml.onnx` 是对 LaMa-Manga fp16 做**权重不变的图变换**得到的兼容版（仅把 FFC 的 rank-5 MatMul 展平），用于在 DirectML GPU 上运行同一份权重；它不是上游原样文件，本仓库不随附权重，正式分发渠道的含模型完整包已包含（GitHub Release 的去模型完整版不含）。仅从源码运行或使用去模型完整版时，可用 [`scripts/build_lama_dml.py`](../../scripts/build_lama_dml.py) 从已下载的 fp16 模型生成（需 `pip install onnx`；`--verify` 另需 onnxruntime）。没有该兼容模型时，生成式修图自动使用 CPU。
 
 > 核对日期：2026-12-30（Asia/Shanghai）。来源 URL、上游修订、许可证、文件大小与 SHA-256 已对照 Hugging Face API 与直链核对；SHA-256 同时与本地文件逐一比对（YAML 为小文件，已下载比对）。上游 `main` 可能更新，复现时请以所列修订或 SHA-256 为准。
 
@@ -32,7 +34,7 @@
 | PP-OCRv6 medium rec | [`PaddlePaddle/PP-OCRv6_medium_rec_onnx`](https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_rec_onnx) @ `50c7eacafc52fa7bcf4194e8cd08e46f8558504b` | <https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_rec_onnx/resolve/main/inference.onnx> · [inference.yml](https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_rec_onnx/resolve/main/inference.yml) | Apache-2.0 |
 | Korean PP-OCRv5 mobile rec | [`PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx`](https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx) @ `5c6f574b8e2230adf4287b33e736d71b9fabd28e`；源模型 [`korean_PP-OCRv5_mobile_rec`](https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec)（Apache-2.0） | <https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.onnx> · [inference.yml](https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx/resolve/main/inference.yml) | Apache-2.0 |
 | LaMa-Manga fp16 ONNX（实验性） | [`Liiesl/lama-manga-onnx-quant`](https://huggingface.co/Liiesl/lama-manga-onnx-quant) @ `51d07e18caf9b1258585d3706fec8986ccbb8cfb`；派生自 `mayocream/lama-manga-onnx`（Apache-2.0）→ `dreMaz/AnimeMangaInpainting`（MIT 声明）→ LaMa（Apache-2.0） | <https://huggingface.co/Liiesl/lama-manga-onnx-quant/resolve/main/lama-manga_fp16.onnx> | Apache-2.0 链 + AnimeMangaInpainting MIT 声明（见 [`lama-manga/`](lama-manga/)） |
-| LaMa-Manga fp16 DirectML 兼容版（R32，可选；非上游原样） | 由本项目 [`scripts/build_lama_dml.py`](../../scripts/build_lama_dml.py) 从上面的 fp16 模型生成；权重不变，仅图变换（FFC rank-5 MatMul 展平） | 本地生成（官方完整便携包已包含） | 与 fp16 模型相同：Apache-2.0 链 + AnimeMangaInpainting MIT 声明（见 [`lama-manga/`](lama-manga/)） |
+| LaMa-Manga fp16 DirectML 兼容版（R32，可选；非上游原样） | 由本项目 [`scripts/build_lama_dml.py`](../../scripts/build_lama_dml.py) 从上面的 fp16 模型生成；权重不变，仅图变换（FFC rank-5 MatMul 展平） | 本地生成（正式分发渠道的含模型完整包已包含；GitHub 去模型完整版不含） | 与 fp16 模型相同：Apache-2.0 链 + AnimeMangaInpainting MIT 声明（见 [`lama-manga/`](lama-manga/)） |
 
 > 上表中的 RT-DETRv2 与 PP-OCR 模型为 Apache-2.0；LaMa-Manga 权重上游 `Liiesl/lama-manga-onnx-quant` 的模型卡声明 Apache-2.0，其来源链中的 AnimeMangaInpainting 微调权重声明 MIT。请保留 [`lama-manga/NOTICE.txt`](lama-manga/NOTICE.txt)、[`lama-manga/THIRD_PARTY_NOTICES.txt`](lama-manga/THIRD_PARTY_NOTICES.txt) 与许可全文。训练数据披露与商用风险提示见模型声明，**正式商业发行前建议另行法务复核**。
 
@@ -82,7 +84,7 @@ models/
 .\.venv\Scripts\python.exe scripts\build_lama_dml.py --verify
 ```
 
-脚本默认读取 `models/lama-manga/lama-manga_fp16.onnx`，输出 `models/lama-manga/lama-manga_fp16_dml.onnx`（约 105 MiB；权重不变、仅图变换）。官方完整便携包已包含生成好的兼容模型；本仓库不分发权重。
+脚本默认读取 `models/lama-manga/lama-manga_fp16.onnx`，输出 `models/lama-manga/lama-manga_fp16_dml.onnx`（约 105 MiB；权重不变、仅图变换）。正式分发渠道的含模型完整包已包含生成好的兼容模型；GitHub Release 的去模型完整版与本仓库均不分发权重。
 
 ## 4. 可选位置（环境变量）
 

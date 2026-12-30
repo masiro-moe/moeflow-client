@@ -1,6 +1,6 @@
 # 第三方许可与来源声明 / Third-Party Notices
 
-本仓库的 **MoeFlow Client 源码**采用 MIT 许可（见 [`LICENSE`](LICENSE)），`tools/psd-studio` 采用 ISC 许可（见 [`tools/psd-studio/LICENSE`](tools/psd-studio/LICENSE)）。但本仓库包含或依赖的第三方组件、前端构建产物、字体与模型各自适用其原有许可；**不能把整个仓库简单描述为“仅 MIT”**。本文件汇总这些组件；模型权重不随本仓库分发。
+本仓库的 **MoeFlow Client 源码**采用 MIT 许可（见 [`LICENSE`](LICENSE)），`tools/psd-studio` 采用 ISC 许可（见 [`tools/psd-studio/LICENSE`](tools/psd-studio/LICENSE)）。但本仓库包含或依赖的第三方组件、前端构建产物、字体与模型各自适用其原有许可；**不能把整个仓库简单描述为“仅 MIT”**。本文件汇总这些组件；模型权重不随本仓库分发（GitHub Release 的去模型完整版同样不含模型权重）。
 
 > 本文件是工程层面的来源与许可说明，不构成法律意见。对外发布二进制包或商业使用前，请按实际分发内容逐项复核，并随附相应许可全文。
 
@@ -67,7 +67,7 @@
 | PP-OCRv6 medium det / rec | OCR 文本检测 / 识别 | [`PaddlePaddle/PP-OCRv6_medium_det_onnx`](https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_det_onnx)、[`PP-OCRv6_medium_rec_onnx`](https://huggingface.co/PaddlePaddle/PP-OCRv6_medium_rec_onnx) | Apache-2.0 |
 | Korean PP-OCRv5 mobile rec | 韩语 OCR | [`PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx`](https://huggingface.co/PaddlePaddle/korean_PP-OCRv5_mobile_rec_onnx) | Apache-2.0 |
 | LaMa-Manga fp16 ONNX（实验性） | 生成式重涂 | [`Liiesl/lama-manga-onnx-quant`](https://huggingface.co/Liiesl/lama-manga-onnx-quant)（派生自 `mayocream/lama-manga-onnx` → `dreMaz/AnimeMangaInpainting` → LaMa） | Apache-2.0 链 + AnimeMangaInpainting MIT 声明 |
-| LaMa-Manga fp16 DirectML 兼容版（R32，可选；非上游原样） | DirectML GPU 下的生成式重涂 | 由本项目从 fp16 模型做权重不变的图变换生成（`scripts/build_lama_dml.py`）；官方完整便携包已包含 | 与 fp16 相同：Apache-2.0 链 + AnimeMangaInpainting MIT 声明 |
+| LaMa-Manga fp16 DirectML 兼容版（R32，可选；非上游原样） | DirectML GPU 下的生成式重涂 | 由本项目从 fp16 模型做权重不变的图变换生成（`scripts/build_lama_dml.py`）；正式分发渠道的含模型完整包已包含（GitHub Release 去模型完整版不含） | 与 fp16 相同：Apache-2.0 链 + AnimeMangaInpainting MIT 声明 |
 
 - 下载地址、大小、SHA-256 与运行时路径见 [`docs/models/README.md`](docs/models/README.md)。
 - 许可与来源全文见 [`docs/models/THIRD_PARTY_MODEL_NOTICES.md`](docs/models/THIRD_PARTY_MODEL_NOTICES.md)，LaMa 专项见 [`docs/models/lama-manga/`](docs/models/lama-manga/)。
