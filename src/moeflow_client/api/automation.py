@@ -4,7 +4,7 @@
 设计一套按钮或者选择方式，供用户用不同工具自动化实现不同阶段的工作，
 如 llm 自动打标、提取文本、翻译，一整套流程；测试注意 token 消耗」。
 
-接口要点：
+接口契约：`moeflow-refactor/15-client/自动化入口-接口契约.md`（v1）。要点：
 
 * 三阶段可各自选工具：**mark** = off / local（CPU ComicDetector）/ llm（视觉 LLM 出框+原文）；
   **extract** = off / local（task-217：本地 OCR，PP-OCRv6 medium 按已有框识别原文）/ llm（视觉 LLM 按已有框识别原文）；
@@ -392,14 +392,41 @@ def _engine_describe(engine: Any) -> dict[str, Any] | None:
     return info if isinstance(info, dict) else None
 
 
+_OCR_DESCRIBE_CACHE_TTL_S = 300.0
+_OCR_DESCRIBE_CACHE: dict[str, Any] = {"engine": None, "at": 0.0, "info": None}
+
+
+def _cached_ocr_describe(engine: Any) -> dict[str, Any] | None:
+    """短缓存 OCR describe（一次约 3.4s；自动化选项/健康检查会被反复轮询）。
+
+    describe() 本身不加载会话，但依赖/Provider 探测在打包环境里约 3 秒级。
+    缓存 5 分钟避免每次进入在线工作区都重复等待；换引擎实例/过期立即重查。
+    """
+    if engine is None:
+        return None
+    now = time.monotonic()
+    if (
+        _OCR_DESCRIBE_CACHE.get("engine") is engine
+        and now - float(_OCR_DESCRIBE_CACHE.get("at") or 0.0) < _OCR_DESCRIBE_CACHE_TTL_S
+    ):
+        info = _OCR_DESCRIBE_CACHE.get("info")
+        if isinstance(info, dict):
+            return info
+    info = _engine_describe(engine)
+    if info is not None:
+        _OCR_DESCRIBE_CACHE.update({"engine": engine, "at": now, "info": info})
+    return info
+
+
 def _ocr_available(engine: Any) -> bool:
     info = _engine_describe(engine)
     return bool(info.get("available")) if info else False
 
 
-def _ocr_unavailable_reason(engine: Any) -> str:
+def _ocr_unavailable_reason(engine: Any, *, info: dict[str, Any] | None = None) -> str:
     """本地 OCR 不可用的可读原因（给 503 文案 / options.local_tools.ocr.reason）。"""
-    info = _engine_describe(engine)
+    if info is None:
+        info = _engine_describe(engine)
     if info is None:
         return "未安装 OCR 模块或引擎初始化失败"
     if info.get("available"):
@@ -6786,11 +6813,16 @@ def automation_options(
     total_files = int(total["c"] or 0)
     files_with_sources = int(with_sources["c"] or 0)
     models = [_model_view(item) for item in _checked_models(llm)]
-    local_ok = _detector_available(detector)
+    # 注意：本地 OCR 的 describe() 会做依赖/Provider 探测（本机约 3.4 秒，见
+    # `/local/v1/ocr/health`），不要再经 _ocr_available/_local_availability 重复调用。
+    # 否则一个 options 请求会串行探测 3~4 次，10~18 秒才返回，直接把自动化条卡在
+    # “正在加载自动化能力…”，也让每次进出在线项目都显得很慢。
+    detect_info = _engine_describe(detector) or {}
+    local_ok = bool(detect_info.get("available"))
     ocr_engine = _get_ocr_engine()
-    ocr_ok = _ocr_available(ocr_engine)
-    ocr_info = _engine_describe(ocr_engine) or {}
-    ocr_reason = None if ocr_ok else _ocr_unavailable_reason(ocr_engine)
+    ocr_info = _cached_ocr_describe(ocr_engine) or {}
+    ocr_ok = bool(ocr_info.get("available"))
+    ocr_reason = None if ocr_ok else _ocr_unavailable_reason(ocr_engine, info=ocr_info)
     # task-48：术语库摘要（生效/待审计数；失败降级，不影响 options）
     glossary_lang = _resolve_lang(pid, langs, target_language) if target_language else None
     try:
@@ -6883,7 +6915,11 @@ def automation_options(
         },
         "stages": stages,
         # task-140：能力 tag 组合（7 种）；task-217：local tool 补 available（detector/ocr 是否就绪）
-        "tag_combos": tag_combos(_local_availability(detector, ocr_engine)),
+        "tag_combos": tag_combos({
+            "mark": local_ok,
+            "ocr": ocr_ok,
+            "mark+ocr": local_ok and ocr_ok,
+        }),
         # task-217：本地工具可用性总览（前端可直接用 local_tools.ocr.available 判断）
         "local_tools": {
             "detect": {"available": local_ok, "label": "本地框选（RT-DETRv2）"},

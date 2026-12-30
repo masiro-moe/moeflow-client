@@ -1,7 +1,7 @@
 # MoeFlow Client（萌翻 MoeFlow 桌面客户端）
 
 > **本地优先的漫画翻译工作台**：离线项目、OCR、LLM 翻译/校对、嵌字、PSD 导出与涂白；数据默认留在你的电脑。
-> A local-first manga translation desktop client for Windows. Version **0.4.2** (R32 fix release; same-day rebuilt again with the captcha timeout fix).
+> A local-first manga translation desktop client for Windows. Version **0.4.2** (R32 fix release; same-day rebuilt again with the online-mirror, automation and captcha-timeout fixes).
 
 [组织 masiro-moe](https://github.com/masiro-moe) · [Releases](https://github.com/masiro-moe/moeflow-client/releases) · [模型下载与许可](docs/models/README.md) · [0.4.2 发布说明](docs/RELEASE-v0.4.2.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
 
@@ -13,8 +13,9 @@
 
 ## 0.4.2 更新摘要（R32）
 
-本版是 **0.4.1 的修正版**（同日再次重建，版本号保持 0.4.2；此前同日重建已删除 DirectML 可用时的绿色提示框，本次重建修复登录验证码超时），主要变化：
+本版是 **0.4.1 的修正版**（同日再次重建，版本号保持 0.4.2；此前同日重建已删除 DirectML 可用时的绿色提示框并修复登录验证码超时，本次重建修复在线项目镜像刷新、同步状态与自动化加载），主要变化：
 
+- **在线项目镜像 / 自动化修复**：修复 `local-mirror/prepare` 在旧式 `source.sid` 映射下重复按 rank 插入原文、触发 `UNIQUE constraint failed: source.fid, source.rank` 返回 HTTP 500 的问题；镜像刷新与后台 pull 写入串行化，兼容两种 source 映射并补齐映射表。打开在线项目时先复用已有本地镜像，补齐缺失页/原文；同步状态条使用真实的 `/workspace/online-lookup`，并在远端 counts/remote_cursor 变化时刷新；自动化条不再因刷新失败被整块禁用，`/automation/options` 避免重复探测本地 OCR 并缓存，加载时间从 10~18 秒降至首次约 4~6 秒、之后约毫秒级。
 - **登录验证码超时修复**：前端本地接口等待上限与后端 60 秒上游超时对齐——验证码/登录态刷新 70 秒，登录/上传预检/创建上传会话/回滚 140 秒，上传目标列表 200 秒。慢网络下验证码最终返回 200 时不再被前端抢先判为超时；上游真正超时显示“验证码超时，请检查服务器地址与网络后重试。”，连接失败显示“无法获取验证码，请检查服务器地址与网络后重试。”，不再暴露 `HTTP 0`/路径/异常等技术细节。
 - **回滚按钮新规则**：只有上传成功后 10 分钟内、本地没有改动、线上协作没有新修改时，回滚按钮才显示且可回滚；超时、本地编辑、待同步、线上修改或服务端 blockers 都会自动取消回滚。错误响应保留 HTTP 状态、业务码、blockers 与提示。
 - **上传同步提速**：原文/译文改为批量接口、首次上传去掉冗余清理、图片 3 路有界并发；20 页基准 **227.15s / 408 请求 → 42.03s / 68 请求（约 5.4×）**。修复带校对/选定译文 PUT 漏导入头导致 409 的旧缺陷。
@@ -212,7 +213,7 @@ npm test
 
 ### 前端静态构建
 
-`src/moeflow_client/static/web/` 已包含 0.4.2 的 R32 前端构建（同日再次重建，含验证码超时修复，不含 `.map`），可直接运行。若要从源码重建：
+`src/moeflow_client/static/web/` 已包含 0.4.2 的 R32 前端构建（同日再次重建，含在线镜像/自动化与验证码超时修复，不含 `.map`），可直接运行。若要从源码重建：
 
 1. 在 monorepo（`masiro-moe/moeflow`，私有）中构建 `frontend-v2`，得到 `build/`；
 2. 在客户端仓库执行：
@@ -239,15 +240,15 @@ npm test
 
 ## 版本、发布与校验
 
-- 当前版本：**0.4.2**（R32 修正版；同日再次重建，修复登录验证码超时，版本号保持 0.4.2）。
+- 当前版本：**0.4.2**（R32 修正版；同日再次重建，修复在线镜像/自动化与登录验证码超时，版本号保持 0.4.2）。
 - 发布说明：[docs/RELEASE-v0.4.2.md](docs/RELEASE-v0.4.2.md)；历史版本：[0.4.1 发布说明](docs/RELEASE-v0.4.1.md)；变更记录：[CHANGELOG.md](CHANGELOG.md)。
 - **v0.4.2 Release 资产**：
-  - `MoeFlow-R15-win-x64-nomodels.zip`（**249,553,533 B / 238.0 MB**；SHA-256 `3aa9d0d384c8f621be55ab146840423b90f6d87d2db867cf91dfe0df6e8b4bcf`）—— **v0.4.2 去模型完整客户端**，解压后即可直接运行（不是仅覆盖升级包）：含完整便携 Python 3.11 runtime 与 site-packages、应用、最终 R32 前端 `static/web`（1.2.1，含验证码超时修复）、psd-studio 与 `node.exe`、空 `data/`；**不含任何模型权重（无 `.onnx`）**。为满足去模型要求，也剔除了第三方依赖自带的 `.onnx` 资源与 psd-studio 第三方 source map（详见包内 `使用说明.txt`）。解压后双击 `启动 MoeFlow 测试版.cmd`；无需系统 Python/Node。同名 `.sha256` 随 Release 提供。
-  - `MoeFlow-R15-patch-r32-timeout-fix.zip`（**566,066 B / 0.54 MB**；SHA-256 `9c671739365e4a6dc80886f4b219e4d47ac48f92e2f737cb3cada83b53e21f85`）—— **适用于上一版 v0.4.2 的覆盖更新小补丁**：只含本次验证码超时修复涉及的 `server_session.py`、对应 `.pyc`、新前端 `index.html`/主资源/`moeflow-build.json`、`BUILD-INFO.json` 与 `使用说明.txt`，不含 runtime/tools/data/模型权重；解压覆盖到上一版 v0.4.2 客户端根目录即可，无数据迁移。上一版 `v0.4.2` 去模型包（SHA-256 `7d4b7810…`）与含模型完整包（SHA-256 `ccd0ab0f…`）的 `app/` 源码与前端相同，均可用本补丁。新用户或 0.4.1 及更早用户请直接下载完整包。同名 `.sha256` 随 Release 提供。
+  - `MoeFlow-R15-win-x64-nomodels.zip`（**249,558,609 B / 238.0 MB**；SHA-256 `a5b847dd574171cd57b53ada7c2434d84b7300349401788cf39660a21fe2bc29`）—— **v0.4.2 去模型完整客户端**，解压后即可直接运行（不是仅覆盖升级包）：含完整便携 Python 3.11 runtime 与 site-packages、应用、最终 R32 前端 `static/web`（1.2.1，含在线镜像/自动化与验证码超时修复）、psd-studio 与 `node.exe`、空 `data/`；**不含任何模型权重（无 `.onnx`）**。为满足去模型要求，也剔除了第三方依赖自带的 `.onnx` 资源与 psd-studio 第三方 source map（详见包内 `使用说明.txt`）。解压后双击 `启动 MoeFlow 测试版.cmd`；无需系统 Python/Node。同名 `.sha256` 随 Release 提供。
+  - `MoeFlow-R15-patch-r32-online-mirror-fix.zip`（**976,212 B / 0.93 MB**；SHA-256 `824e6246193f7915f1da26c6d0c0d69019f442888418ede68aa12fd506401e79`）—— **适用于此前 v0.4.2 构建的累积覆盖更新小补丁**（含在线镜像/自动化修复与上一轮验证码超时修复）：只含相关 `server_session.py`、`online_bridge.py`、`pull_sync.py`、`api/automation.py` 及对应 `.pyc`、新前端 `index.html`/主资源/`moeflow-build.json`、`BUILD-INFO.json` 与 `使用说明.txt`，不含 runtime/tools/data/模型权重；解压覆盖到客户端根目录即可，无数据迁移。适用于原始 v0.4.2 去模型包（SHA-256 `7d4b7810…`）、原始含模型完整包（SHA-256 `ccd0ab0f…`）以及上一轮验证码修复版（SHA-256 `3aa9d0d3…`）。新用户或 0.4.1 及更早用户请直接下载完整包。同名 `.sha256` 随 Release 提供。
   - 模型不在包内：OCR / 框选 / 生成式重绘需按 [docs/models/README.md](docs/models/README.md) 下载并放到解压目录的 `models/`，或使用正式分发渠道的**含模型完整包**。R32 的 DirectML 兼容模型也不在包内：CPU 可用，GPU 需自备或按 `scripts/build_lama_dml.py` 生成。
   - GitHub 自动生成的 Source code (zip/tar.gz)：源码，**不含模型权重**。
-  - **含模型完整客户端** `MoeFlow-R15-win-x64.zip`（约 722.4 MB，含 OCR/框选/LaMa 与 R32 DML 兼容模型）**不随 GitHub 发布**；请通过正式分发渠道获取。**请勿把含模型的完整包上传到公开 Release。** 本轮修复未重新导出含模型完整包；上一版 v0.4.2 含模型包可直接应用上述小补丁。
-  - 历史说明：R31→R32 的旧无模型覆盖升级包 `MoeFlow-R15-patch-r32-nomodels.zip` 及其 `.sha256` 已从本 Release 移除；当前 Release 额外提供的是上一条所述、仅适用于上一版 v0.4.2 的验证码超时修复小补丁。
+  - **含模型完整客户端** `MoeFlow-R15-win-x64.zip`（约 722.4 MB，含 OCR/框选/LaMa 与 R32 DML 兼容模型）**不随 GitHub 发布**；请通过正式分发渠道获取。**请勿把含模型的完整包上传到公开 Release。** 本轮修复未重新导出含模型完整包；此前 v0.4.2 含模型包可直接应用上述累积小补丁。
+  - 历史说明：R31→R32 的旧无模型覆盖升级包 `MoeFlow-R15-patch-r32-nomodels.zip` 与上一轮的 `MoeFlow-R15-patch-r32-timeout-fix.zip` 已从本 Release 移除；当前提供的累积补丁已包含验证码超时修复与在线镜像/自动化修复。
 - **模型校验**：每个模型的大小与 SHA-256 在 [docs/models/README.md](docs/models/README.md)；`scripts/download_models.ps1` 会自动校验，或使用 `Get-FileHash -Algorithm SHA256` / `sha256sum` 对照。校验失败时不要使用该模型。
 - 本仓库以**源码**为主，并在 GitHub Release 提供可直接运行的**去模型完整客户端**；当前未对可执行文件签名，GitHub tag 也未做 GPG 签名。请以本仓库与 GitHub Release 页面为准，警惕其他来源的二次打包。
 - 请勿在公开 issue 中粘贴令牌、Cookie、服务器地址、工作区数据或含个人信息的截图。
@@ -257,6 +258,7 @@ npm test
 - 主要面向 **Windows 10/11 x64**；其他平台未做完整验证（psd-studio CLI 可在 macOS/Linux 运行，但客户端桌面外壳/PSD 自动探测未在此仓库承诺）。
 - **模型与字体不随仓库分发（GitHub Release 去模型完整版也不含模型）**；未下载模型时，OCR/框选/生成式功能会如实显示不可用。字体识别默认使用系统/用户字体目录，**Gakusan 不是默认依赖**；仅在显式设置旧 Gakusan 兼容环境变量时才需要自备对应字体。
 - **LaMa-Manga 生成式重涂为实验性功能**；DirectML GPU 需要 R32 兼容模型（正式分发渠道的含模型完整包随附；GitHub 去模型完整版不含，或由 `scripts/build_lama_dml.py` 生成），缺少时 `auto` 使用 CPU，失败也会回退 CPU；低置信度目标需要手动确认掩膜；生成式图层的缓存不随设备/线程变化自动失效。
+- **自动化视觉翻译需要多模态模型**：默认“自动翻译”使用视觉 LLM，请在「设置 → 模型」勾选支持图片的模型；若本地只有纯文本模型，请使用本地 OCR + 文字翻译，或安装可用的视觉模型。
 - **PyMuPDF 为 AGPL-3.0/商业双许可**；商业闭源分发前需要法务评估，或采用不依赖它的替代构建。
 - **前端源码位于私有 monorepo**；本仓库只包含构建产物。若要修改界面，需要 monorepo 访问权限后重新构建并同步 `static/web`。
 - 这是一个持续开发中的客户端，可能包含未完成的边界情况；请保留本地数据备份，重要项目先在副本上验证。

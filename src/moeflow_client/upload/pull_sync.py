@@ -934,7 +934,7 @@ class PullSyncManager:
         canonical = json.dumps(norm, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return _short_hash(canonical)
 
-    def apply_snapshot(self, pid: str, norm: dict[str, Any]) -> dict[str, Any]:
+    def _apply_snapshot_unlocked(self, pid: str, norm: dict[str, Any]) -> dict[str, Any]:
         """把线上标准快照应用到本地（LWW：线上为最新）。返回变更统计（applied/changed/conflicts/...）。"""
         stats: dict[str, int] = {"changed": 0, "applied": 0, "conflicts": 0, "sources_updated": 0, "translations_updated": 0, "translations_inserted": 0, "sources_inserted": 0, "files_updated": 0, "project_updated": 0, "typeset_updated": 0, "typeset_inserted": 0}
         ts = now_ms()
@@ -1144,6 +1144,15 @@ class PullSyncManager:
             changes.append({"kind": "source_deleted", "source_id": ls["slid"]})
         stats["changes"] = changes[:200]
         return stats
+
+    def apply_snapshot(self, pid: str, norm: dict[str, Any]) -> dict[str, Any]:
+        """把线上快照应用到本地；与 online_bridge.refresh_mirror 串行化，避免两条写入通路
+        对同一镜像文件/原文产生「先查再插」竞态（source.fid/rank 唯一约束、映射表冲突）。
+        """
+        from .online_bridge import mirror_write_lock  # noqa: PLC0415 - 延迟导入避免循环依赖
+
+        with mirror_write_lock():
+            return self._apply_snapshot_unlocked(pid, norm)
 
     def pull(self, pid: str, *, force: bool = False, probe: bool = True) -> dict[str, Any]:
         """同步拉取一个绑定项目（同步调用）。

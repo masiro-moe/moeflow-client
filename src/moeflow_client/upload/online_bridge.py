@@ -32,6 +32,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
 import time
 from typing import Any
 
@@ -51,6 +52,21 @@ from ..ids import (
 from .online_workspace import OnlineOutboxWorker, OnlineProvider, _worker
 
 logger = logging.getLogger("moeflow_client.online_bridge")
+
+# 在线只读镜像可能同时被两条通路刷新：
+# - `refresh_mirror`（进入在线项目 / 远端变更后的 local-mirror/prepare）
+# - `pull_sync.apply_snapshot`（SyncStatusBar 触发的后台监听同步）
+# 两者都会按 online id 查找/创建本地 file/source/translation。SQLite 事务只能保证单条
+# SQL 原子，不能保证「先查再插」的竞态；历史故障里就出现过 pull 先插入旧式 source.sid 行，
+# 随后 prepare 又按 rank 插入同一行 → UNIQUE constraint failed。用进程内可重入锁把两段
+# 写入串行化（同一进程内），同时下面兼容两种 source 映射方式。
+_MIRROR_WRITE_LOCK = threading.RLock()
+
+
+def mirror_write_lock() -> threading.RLock:
+    """返回在线镜像写入锁（pull_sync 也使用；RLock，避免同线程嵌套死锁）。"""
+    return _MIRROR_WRITE_LOCK
+
 
 #: `GET /local/v1/workspace/online-lookup`（挂到 workspace router 同前缀；online/ 前缀之外）
 lookup_router = APIRouter(prefix="/workspace", tags=["online"])
@@ -222,7 +238,7 @@ def _fetch_online(provider: OnlineProvider, method: str, path: str, body: Any = 
     return provider.request_json(method, path, body)
 
 
-def refresh_mirror(db: Database, provider: OnlineProvider, storage: Any, online_pid: str, *, with_images: bool = True) -> dict[str, Any]:
+def _refresh_mirror_unlocked(db: Database, provider: OnlineProvider, storage: Any, online_pid: str, *, with_images: bool = True) -> dict[str, Any]:
     """在线 → 本地只读镜像（幂等、增量）：项目/文件/原文/我的译文/目标语言映射；原图按内容寻址下载。"""
     ensure_tables(db)
     ts = now_ms()
@@ -369,11 +385,25 @@ def refresh_mirror(db: Database, provider: OnlineProvider, storage: Any, online_
             # 本地镜像的该文件/该语言当前行（用于 upsert）
             # task-294：镜像 source.sid 置 NULL → 用 online_source_map 查已有镜像行（online_sid → local_slid）
             mapped_rows = db.query_all(
-                "SELECT m.online_sid AS sid, s.slid AS slid, s.content AS content FROM online_source_map m "
+                "SELECT m.online_sid AS sid, s.slid AS slid, s.content AS content, s.rank AS rank FROM online_source_map m "
                 "JOIN source s ON s.slid = m.local_slid WHERE s.fid = ?",
                 (local_fid,),
             )
-            by_sid = {str(r["sid"]): r for r in mapped_rows if r["sid"]}
+            by_sid = {str(r["sid"]): dict(r) for r in mapped_rows if r["sid"]}
+            # 兼容旧镜像：早期版本 / pull_sync 某些路径会把 online sid 直接写在
+            # source.sid，而不是 online_source_map。只按新表查会让本次刷新把这些
+            # 行误判成「线上新增 source」，再用相同 rank INSERT → UNIQUE 冲突，
+            # 导致 local-mirror/prepare 每次 500、镜像永远缺新文件/缺映射。
+            legacy_rows = db.query_all(
+                "SELECT slid, sid, content, rank FROM source WHERE fid = ? AND sid IS NOT NULL AND sid != ''",
+                (local_fid,),
+            )
+            legacy_only_sids: set[str] = set()
+            for r in legacy_rows:
+                sid = str(r["sid"])
+                if sid and sid not in by_sid:
+                    by_sid[sid] = dict(r)
+                    legacy_only_sids.add(sid)
             for rank, s in enumerate(srcs):
                 online_sid = str(s.get("id") or "")
                 if not online_sid:
@@ -386,15 +416,39 @@ def refresh_mirror(db: Database, provider: OnlineProvider, storage: Any, online_
                 if lm is not None:
                     local_slid = str(lm["slid"])
                     # 原文内容：只在本地未 dirty 时刷新（保留本地自动化 OCR 的 dirty 内容）
-                    with db.transaction() as conn:
-                        conn.execute("UPDATE source SET rank = ? WHERE slid = ?", (rank, local_slid))
+                    cur_rank = int(lm.get("rank") or 0)
+                    if cur_rank != rank:
+                        # 若目标 rank 已被本文件其它 source 占用（例如线上重排 source），
+                        # 不强行 UPDATE 触发 UNIQUE；等后续完整同步再收敛，先保证镜像可刷新。
+                        occupied = db.query_one(
+                            "SELECT 1 AS x FROM source WHERE fid = ? AND rank = ? AND slid != ?",
+                            (local_fid, rank, local_slid),
+                        )
+                        if occupied is None:
+                            with db.transaction() as conn:
+                                conn.execute("UPDATE source SET rank = ? WHERE slid = ?", (rank, local_slid))
+                    # 把旧式 source.sid 映射补进 online_source_map（供 online-lookup / 自动化使用）
+                    if online_sid in legacy_only_sids:
+                        with db.transaction() as conn:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO online_source_map(online_sid, local_slid, online_fid, created_at) "
+                                "VALUES (?, ?, ?, ?)",
+                                (online_sid, local_slid, online_fid, ts),
+                            )
                 else:
                     local_slid = new_id(PREFIX_SOURCE)
+                    insert_rank = rank
+                    occupied = db.query_one(
+                        "SELECT 1 AS x FROM source WHERE fid = ? AND rank = ?", (local_fid, rank)
+                    )
+                    if occupied is not None:
+                        mx = db.query_one("SELECT COALESCE(MAX(rank), -1) AS m FROM source WHERE fid = ?", (local_fid,))
+                        insert_rank = int(mx["m"] if mx is not None else -1) + 1
                     with db.transaction() as conn:
                         conn.execute(
                             "INSERT INTO source(slid, sid, fid, rank, content, x, y, vertices_json, position_type, "
                             "machine, blank, box_source, confidence, updated_at, dirty) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'manual', 0, ?, 0)",
-                            (local_slid, local_fid, rank, str(s.get("content") or ""), float(s.get("x") or 0.0), float(s.get("y") or 0.0),
+                            (local_slid, local_fid, insert_rank, str(s.get("content") or ""), float(s.get("x") or 0.0), float(s.get("y") or 0.0),
                              json.dumps(verts, ensure_ascii=False), int(s.get("position_type") or 1), 1 if s.get("machine") else 0, ts),
                         )
                         conn.execute("INSERT INTO online_source_map(online_sid, local_slid, online_fid, created_at) VALUES (?, ?, ?, ?)", (online_sid, local_slid, online_fid, ts))
@@ -431,6 +485,12 @@ def refresh_mirror(db: Database, provider: OnlineProvider, storage: Any, online_
     counts["local_pid"] = local_pid
     counts["online_pid"] = online_pid
     return counts
+
+
+def refresh_mirror(db: Database, provider: OnlineProvider, storage: Any, online_pid: str, *, with_images: bool = True) -> dict[str, Any]:
+    """在线 → 本地只读镜像（幂等、增量）；与 pull_sync 写入串行化。"""
+    with _MIRROR_WRITE_LOCK:
+        return _refresh_mirror_unlocked(db, provider, storage, online_pid, with_images=with_images)
 
 
 # ---------------------------------------------------------------------------

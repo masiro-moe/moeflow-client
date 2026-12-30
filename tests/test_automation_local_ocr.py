@@ -508,6 +508,38 @@ def test_options_extract_local_tools_and_local_ocr_availability(api: Api, app, m
     assert "模型" in lt2["ocr"]["reason"] and lt2["ocr"]["model_present"] is False
 
 
+def test_options_ocr_describe_once_and_short_cache(api: Api, app, monkeypatch):
+    """options 一次请求只 describe OCR 一次；缓存期内重复进入复用（避免每次 10-18s）。"""
+    pid = new_project(api, name="local options cache")["id"]
+
+    class CountingOcrEngine(FakeOcrEngine):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.describe_calls = 0
+
+        def describe(self):
+            self.describe_calls += 1
+            return super().describe()
+
+    engine = CountingOcrEngine(available=True)
+    use_fake_ocr(monkeypatch, engine)
+    use_fake_detector(app, FakeDetector(available=True))
+    body = api.get("/automation/options", params={"project_id": pid})
+    assert body.status_code == 200, body.text
+    assert body.json()["local_tools"]["ocr"]["available"] is True
+    assert engine.describe_calls == 1, "一个 options 请求不应重复探测 OCR"
+    body2 = api.get("/automation/options", params={"project_id": pid})
+    assert body2.status_code == 200
+    assert engine.describe_calls == 1, "缓存期内应复用"
+
+    # 换一个引擎实例（例如模型目录/状态变化）→ 必须重新探测，不能沿用旧缓存。
+    engine2 = CountingOcrEngine(available=False, describe_extra={"model_present": False})
+    use_fake_ocr(monkeypatch, engine2)
+    body3 = api.get("/automation/options", params={"project_id": pid}).json()
+    assert body3["local_tools"]["ocr"]["available"] is False
+    assert engine2.describe_calls == 1
+
+
 # ===========================================================================
 # 2. validate：本地 OCR 引擎可用性 / 旧 stages / LLM 默认路径不变
 # ===========================================================================

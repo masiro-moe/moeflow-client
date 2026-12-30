@@ -1,7 +1,7 @@
 {
   "source": "frontend-v2/build",
-  "source_build_mtime_utc": "2026-12-30T08:08:37.875574+00:00",
-  "installed_at_utc": "2026-12-30T08:08:38.381052+00:00",
+  "source_build_mtime_utc": "2026-12-30T09:10:08.279344+00:00",
+  "installed_at_utc": "2026-12-30T09:10:08.778537+00:00",
   "web_prefix": "/ui",
   "files": 33,
   "with_maps": false,
@@ -9,7 +9,7 @@
     "/static/favicon.png?v=20261228",
     "/static/logo192.png?v=20261228",
     "/static/manifest.json?v=20261228",
-    "/assets/index-aJuHNq5X.js",
+    "/assets/index-S6Pqx6_s.js",
     "/assets/base-5CEZG9fA.js",
     "/assets/antd-C-2ABfQW.js",
     "/assets/utils-FCKjzrYG.js",
@@ -21,6 +21,6 @@
     "/assets/antd-h6Vbzdy0.css",
     "/assets/index-BeHe8cZy.css"
   ],
-  "index_sha256": "3e1d8670550a8e708b5bfa804e48b72030876034f866a57005e8a8345e7de521",
+  "index_sha256": "abe1576fc9eb0371cc92a3d3f10edfdb08c20b8c02cd5caeb4971e5514cb56a9",
   "source_original_abs": "（打包时已脱敏，原始构建机路径见构建报告）"
 }

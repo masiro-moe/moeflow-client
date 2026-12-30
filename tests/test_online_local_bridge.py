@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """task-293：在线项目本地只读镜像 + 本地自动化脏行 → 在线限速 outbox 桥接（upload/online_bridge.py）。
 
 覆盖：
@@ -184,3 +184,53 @@ def test_http_endpoints_prepare_and_lookup(tmp_path: Path):
             r = await c.post("/local/v1/online/projects/nope/automation/sync-local", json={})
             assert r.status_code == 404 and r.json()["code"] == "ONLINE_MIRROR_NOT_FOUND"
     asyncio.run(go())
+
+
+def test_refresh_mirror_handles_legacy_source_sid_and_new_remote_file(tmp_path: Path):
+    """回归：镜像里已有 source.sid 旧式映射（pull_sync 写入）时，再次 prepare 不应因
+    source(fid, rank) 唯一约束 500，并且要能补齐新远端文件与 online_source_map。"""
+    db, storage, up, app, provider, worker, thr = _environment(tmp_path)
+    first = ob.refresh_mirror(db, provider, storage, "onpid")
+    local_pid = first["local_pid"]
+    assert first["files"] == 1 and first["sources"] == 2
+
+    # 模拟历史/pull_sync 留下的旧式映射：source.sid 直接写 online sid，online_source_map 为空。
+    with db.transaction() as conn:
+        conn.execute("DELETE FROM online_source_map")
+        conn.execute("UPDATE source SET sid = CASE rank WHEN 0 THEN 'onsrc1' ELSE 'onsrc2' END")
+    assert db.query_one("SELECT COUNT(*) c FROM online_source_map")["c"] == 0
+
+    class TwoFileUpStream:
+        def __call__(self, req: httpx.Request) -> httpx.Response:
+            path = req.url.path
+            if path == "/v1/projects/onpid/files":
+                return httpx.Response(200, json=[
+                    {"id": "onfile1", "name": "p1.png", "url": "http://mock.local/storage/files/p1.png", "type": 2},
+                    {"id": "onfile2", "name": "p2.png", "url": "http://mock.local/storage/files/p2.png", "type": 2},
+                ])
+            if path == "/storage/files/p2.png":
+                return httpx.Response(200, content=PNG, headers={"content-type": "image/png"})
+            if path == "/v1/files/onfile2/sources":
+                return httpx.Response(200, json=[
+                    {"id": "onsrc3", "content": "新文件原文", "x": 0.2, "y": 0.3, "position_type": 1, "vertices": [], "vertices_unit": 1},
+                ])
+            return up(req)
+
+    provider2 = OnlineProvider(app=app, transport=httpx.MockTransport(TwoFileUpStream()))
+    second = ob.refresh_mirror(db, provider2, storage, "onpid")
+    assert second["local_pid"] == local_pid
+    assert second["files"] == 2 and second["sources"] == 3, second
+    assert db.query_one("SELECT COUNT(*) c FROM file WHERE pid = ?", (local_pid,))["c"] == 2
+    assert db.query_one("SELECT COUNT(*) c FROM source")["c"] == 3
+    # 旧式 source.sid 行被识别并补齐映射（不重复插入 source）
+    maps = {str(r["online_sid"]) for r in db.query_all("SELECT online_sid FROM online_source_map")}
+    assert {"onsrc1", "onsrc2", "onsrc3"} <= maps, maps
+    look = ob.online_lookup(SimpleNamespace(app=app))
+    assert "onfile2" in look["files"]
+    assert {"onsrc1", "onsrc2", "onsrc3"} <= set(look["sources"])
+
+    # 再 prepare 一次仍幂等（不触发唯一约束，不重复建行）
+    third = ob.refresh_mirror(db, provider2, storage, "onpid")
+    assert third["files"] == 2 and third["sources"] == 3
+    assert db.query_one("SELECT COUNT(*) c FROM source")["c"] == 3
+    assert db.query_one("SELECT COUNT(*) c FROM file WHERE pid = ?", (local_pid,))["c"] == 2
