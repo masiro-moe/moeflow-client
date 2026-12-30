@@ -4,7 +4,7 @@
 
 ## [0.4.2] — 2026-12-30
 
-**0.4.1 的修正版本（R32；同日重建，版本号保持 0.4.2）**。
+**0.4.1 的修正版本（R32；同日再次重建，版本号保持 0.4.2）**。
 
 ### 新增/改进
 - 设置页「生成式修图」：DirectML GPU 支持（新增权重不变的图变换兼容模型 `lama-manga_fp16_dml.onnx`；`auto` 优先 GPU，失败自动回退 CPU）；删除顶部蓝色提示框与 DirectML 可用时的绿色提示框。
@@ -13,6 +13,7 @@
 - 新增公开的 `scripts/build_lama_dml.py`（从 fp16 模型生成 DirectML 兼容模型；不随仓库分发权重）。
 
 ### 修复
+- 登录验证码超时：前端本地接口等待上限从验证码 20 秒 / 登录 30 秒提升到验证码与刷新 70 秒、登录/预检/创建上传会话/回滚 140 秒、上传目标列表 200 秒，覆盖后端默认 60 秒单次上游超时；慢网络下服务端验证码最终 200 时不再被前端抢先判超时。验证码上游超时返回 504 `CAPTCHA_TIMEOUT` 并显示“验证码超时，请检查服务器地址与网络后重试。”，连接失败返回 502 `CAPTCHA_UNREACHABLE` 并显示“无法获取验证码，请检查服务器地址与网络后重试。”，不再暴露 `HTTP 0`/路径/异常细节。
 - 回滚按钮仅在上传成功后 10 分钟内、本地无改动、线上无协作修改时可用；超时/有修改自动取消，4xx 业务码与 blockers 原样透传。
 - 字体识别默认从系统/用户字体目录读取候选，不再依赖 Gakusan 字体或硬编码测试目录；旧 Gakusan 双目录仅作显式环境变量兼容路径。
 - 在线项目图片、用户头像、团队头像加载失败（Cloudflare 本地 Referer 403）：`Referrer-Policy: no-referrer` + `/storage` 反代剥离 Referer/Origin + 前端同源 storage URL 归一。
@@ -20,8 +21,9 @@
 - 修复带校对/选定译文 PUT 漏导入头导致 409 与回滚阻断的旧缺陷。
 
 ### 发布
-- GitHub Release `v0.4.2` 主资产改为**去模型完整客户端** `MoeFlow-R15-win-x64-nomodels.zip`（含完整便携 runtime、应用、前端与 PSD 工具链，可直接解压运行；不含任何模型权重/`.onnx`，也不含第三方依赖的 source map）。OCR/框选/生成式模型需按 `docs/models/README.md` 自行下载并放到 `models/`，或使用正式分发渠道的含模型完整包。
-- 旧的无模型覆盖升级包 `MoeFlow-R15-patch-r32-nomodels.zip` 已从 Release 移除，不再作为 GitHub 下载资产；含模型完整包仍只通过正式分发渠道提供。
+- GitHub Release `v0.4.2` 主资产覆盖为更新后的**去模型完整客户端** `MoeFlow-R15-win-x64-nomodels.zip`（249,553,533 B；SHA-256 `3aa9d0d384c8f621be55ab146840423b90f6d87d2db867cf91dfe0df6e8b4bcf`；含完整便携 runtime、应用、最终前端与 PSD 工具链，可直接解压运行；不含任何模型权重/`.onnx`，也不含第三方依赖的 source map）。OCR/框选/生成式模型需按 `docs/models/README.md` 自行下载并放到 `models/`，或使用正式分发渠道的含模型完整包。
+- 新增适用于上一版 v0.4.2 的覆盖更新小补丁 `MoeFlow-R15-patch-r32-timeout-fix.zip`（566,066 B；SHA-256 `9c671739365e4a6dc80886f4b219e4d47ac48f92e2f737cb3cada83b53e21f85`），只含本次验证码超时修复相关文件，不含 runtime/tools/data/模型权重；上一版 v0.4.2 去模型包与含模型完整包均可用。本轮未重新导出含模型完整包。
+- 历史说明：R31→R32 的旧无模型覆盖升级包 `MoeFlow-R15-patch-r32-nomodels.zip` 已从 Release 移除；含模型完整包仍只通过正式分发渠道提供。
 
 ## [0.4.1] — 2026-12-30
 

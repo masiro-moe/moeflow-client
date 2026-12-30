@@ -345,6 +345,25 @@ class ServerSessionManager:
     def _upstream_error(self, exc: ServerError, *, action: str) -> ApiError:
         message = _human_error(exc.body, str(exc))
         if exc.status_code == 0:
+            # 验证码是登录页第一个网络请求：给用户明确、可操作的提示，不把
+            # httpx 的超时/连接异常和上游路径原样抛到界面（用户截图里的
+            # “HTTP 0 POST /v1/captchas: 上游超时: timed out”看不出该做什么）。
+            if action == "captcha":
+                if exc.code == "TIMEOUT":
+                    return ApiError(
+                        504,
+                        "CAPTCHA_TIMEOUT",
+                        "验证码超时，请检查服务器地址与网络后重试。",
+                        online=False,
+                        upstream_status=0,
+                    )
+                return ApiError(
+                    502,
+                    "CAPTCHA_UNREACHABLE",
+                    "无法获取验证码，请检查服务器地址与网络后重试。",
+                    online=False,
+                    upstream_status=0,
+                )
             return ApiError(
                 502,
                 "SERVER_UNREACHABLE",

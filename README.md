@@ -1,7 +1,7 @@
 # MoeFlow Client（萌翻 MoeFlow 桌面客户端）
 
 > **本地优先的漫画翻译工作台**：离线项目、OCR、LLM 翻译/校对、嵌字、PSD 导出与涂白；数据默认留在你的电脑。
-> A local-first manga translation desktop client for Windows. Version **0.4.2** (R32 fix release; same-day rebuilt).
+> A local-first manga translation desktop client for Windows. Version **0.4.2** (R32 fix release; same-day rebuilt again with the captcha timeout fix).
 
 [组织 masiro-moe](https://github.com/masiro-moe) · [Releases](https://github.com/masiro-moe/moeflow-client/releases) · [模型下载与许可](docs/models/README.md) · [0.4.2 发布说明](docs/RELEASE-v0.4.2.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
 
@@ -13,8 +13,9 @@
 
 ## 0.4.2 更新摘要（R32）
 
-本版是 **0.4.1 的修正版**（同日重建，版本号保持 0.4.2；重建版也删除了 DirectML 可用时的绿色提示框），主要变化：
+本版是 **0.4.1 的修正版**（同日再次重建，版本号保持 0.4.2；此前同日重建已删除 DirectML 可用时的绿色提示框，本次重建修复登录验证码超时），主要变化：
 
+- **登录验证码超时修复**：前端本地接口等待上限与后端 60 秒上游超时对齐——验证码/登录态刷新 70 秒，登录/上传预检/创建上传会话/回滚 140 秒，上传目标列表 200 秒。慢网络下验证码最终返回 200 时不再被前端抢先判为超时；上游真正超时显示“验证码超时，请检查服务器地址与网络后重试。”，连接失败显示“无法获取验证码，请检查服务器地址与网络后重试。”，不再暴露 `HTTP 0`/路径/异常等技术细节。
 - **回滚按钮新规则**：只有上传成功后 10 分钟内、本地没有改动、线上协作没有新修改时，回滚按钮才显示且可回滚；超时、本地编辑、待同步、线上修改或服务端 blockers 都会自动取消回滚。错误响应保留 HTTP 状态、业务码、blockers 与提示。
 - **上传同步提速**：原文/译文改为批量接口、首次上传去掉冗余清理、图片 3 路有界并发；20 页基准 **227.15s / 408 请求 → 42.03s / 68 请求（约 5.4×）**。修复带校对/选定译文 PUT 漏导入头导致 409 的旧缺陷。
 - **生成式修图 GPU**：根因是 DirectML 不支持 LaMa FFC 的 5 维 MatMul；新增权重不变的图变换兼容模型 `lama-manga_fp16_dml.onnx`。`auto` 在 DML provider 与兼容模型都可用时优先 GPU，初始化/推理失败自动回退 CPU。设置页顶部蓝色提示框、以及 DirectML 可用时的绿色提示框均已删除（警告/错误/回退提示保留）。
@@ -211,7 +212,7 @@ npm test
 
 ### 前端静态构建
 
-`src/moeflow_client/static/web/` 已包含 0.4.2 的 R32 前端构建（同日重建，不含 `.map`），可直接运行。若要从源码重建：
+`src/moeflow_client/static/web/` 已包含 0.4.2 的 R32 前端构建（同日再次重建，含验证码超时修复，不含 `.map`），可直接运行。若要从源码重建：
 
 1. 在 monorepo（`masiro-moe/moeflow`，私有）中构建 `frontend-v2`，得到 `build/`；
 2. 在客户端仓库执行：
@@ -238,14 +239,15 @@ npm test
 
 ## 版本、发布与校验
 
-- 当前版本：**0.4.2**（R32 修正版；同日重建，版本号保持 0.4.2）。
+- 当前版本：**0.4.2**（R32 修正版；同日再次重建，修复登录验证码超时，版本号保持 0.4.2）。
 - 发布说明：[docs/RELEASE-v0.4.2.md](docs/RELEASE-v0.4.2.md)；历史版本：[0.4.1 发布说明](docs/RELEASE-v0.4.1.md)；变更记录：[CHANGELOG.md](CHANGELOG.md)。
 - **v0.4.2 Release 资产**：
-  - `MoeFlow-R15-win-x64-nomodels.zip`（**249,552,216 B / 238.0 MB**；SHA-256 `7d4b78102ff2f8822c67e3723b19dfea07163405c838b759b12dc1522709572d`）—— **v0.4.2 去模型完整客户端**，解压后即可直接运行（不是仅覆盖升级包）：含完整便携 Python 3.11 runtime 与 site-packages、应用、最终 R32 前端 `static/web`（1.2.1）、psd-studio 与 `node.exe`、空 `data/`；**不含任何模型权重（无 `.onnx`）**。为满足去模型要求，也剔除了第三方依赖自带的 `.onnx` 资源与 psd-studio 第三方 source map（详见包内 `使用说明.txt`）。解压后双击 `启动 MoeFlow 测试版.cmd`；无需系统 Python/Node。同名 `.sha256` 随 Release 提供。
+  - `MoeFlow-R15-win-x64-nomodels.zip`（**249,553,533 B / 238.0 MB**；SHA-256 `3aa9d0d384c8f621be55ab146840423b90f6d87d2db867cf91dfe0df6e8b4bcf`）—— **v0.4.2 去模型完整客户端**，解压后即可直接运行（不是仅覆盖升级包）：含完整便携 Python 3.11 runtime 与 site-packages、应用、最终 R32 前端 `static/web`（1.2.1，含验证码超时修复）、psd-studio 与 `node.exe`、空 `data/`；**不含任何模型权重（无 `.onnx`）**。为满足去模型要求，也剔除了第三方依赖自带的 `.onnx` 资源与 psd-studio 第三方 source map（详见包内 `使用说明.txt`）。解压后双击 `启动 MoeFlow 测试版.cmd`；无需系统 Python/Node。同名 `.sha256` 随 Release 提供。
+  - `MoeFlow-R15-patch-r32-timeout-fix.zip`（**566,066 B / 0.54 MB**；SHA-256 `9c671739365e4a6dc80886f4b219e4d47ac48f92e2f737cb3cada83b53e21f85`）—— **适用于上一版 v0.4.2 的覆盖更新小补丁**：只含本次验证码超时修复涉及的 `server_session.py`、对应 `.pyc`、新前端 `index.html`/主资源/`moeflow-build.json`、`BUILD-INFO.json` 与 `使用说明.txt`，不含 runtime/tools/data/模型权重；解压覆盖到上一版 v0.4.2 客户端根目录即可，无数据迁移。上一版 `v0.4.2` 去模型包（SHA-256 `7d4b7810…`）与含模型完整包（SHA-256 `ccd0ab0f…`）的 `app/` 源码与前端相同，均可用本补丁。新用户或 0.4.1 及更早用户请直接下载完整包。同名 `.sha256` 随 Release 提供。
   - 模型不在包内：OCR / 框选 / 生成式重绘需按 [docs/models/README.md](docs/models/README.md) 下载并放到解压目录的 `models/`，或使用正式分发渠道的**含模型完整包**。R32 的 DirectML 兼容模型也不在包内：CPU 可用，GPU 需自备或按 `scripts/build_lama_dml.py` 生成。
   - GitHub 自动生成的 Source code (zip/tar.gz)：源码，**不含模型权重**。
-  - **含模型完整客户端** `MoeFlow-R15-win-x64.zip`（约 722.4 MB，含 OCR/框选/LaMa 与 R32 DML 兼容模型）**不随 GitHub 发布**；请通过正式分发渠道获取。**请勿把含模型的完整包上传到公开 Release。**
-  - 旧的无模型覆盖升级包 `MoeFlow-R15-patch-r32-nomodels.zip` 及其 `.sha256` 已从本 Release 移除，不再作为下载资产。
+  - **含模型完整客户端** `MoeFlow-R15-win-x64.zip`（约 722.4 MB，含 OCR/框选/LaMa 与 R32 DML 兼容模型）**不随 GitHub 发布**；请通过正式分发渠道获取。**请勿把含模型的完整包上传到公开 Release。** 本轮修复未重新导出含模型完整包；上一版 v0.4.2 含模型包可直接应用上述小补丁。
+  - 历史说明：R31→R32 的旧无模型覆盖升级包 `MoeFlow-R15-patch-r32-nomodels.zip` 及其 `.sha256` 已从本 Release 移除；当前 Release 额外提供的是上一条所述、仅适用于上一版 v0.4.2 的验证码超时修复小补丁。
 - **模型校验**：每个模型的大小与 SHA-256 在 [docs/models/README.md](docs/models/README.md)；`scripts/download_models.ps1` 会自动校验，或使用 `Get-FileHash -Algorithm SHA256` / `sha256sum` 对照。校验失败时不要使用该模型。
 - 本仓库以**源码**为主，并在 GitHub Release 提供可直接运行的**去模型完整客户端**；当前未对可执行文件签名，GitHub tag 也未做 GPG 签名。请以本仓库与 GitHub Release 页面为准，警惕其他来源的二次打包。
 - 请勿在公开 issue 中粘贴令牌、Cookie、服务器地址、工作区数据或含个人信息的截图。

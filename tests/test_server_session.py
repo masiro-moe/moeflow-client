@@ -205,6 +205,39 @@ def test_login_flow_never_exposes_token(api: Asgi, app, fake: FakeMoeFlowServer,
 
 
 # ---------------------------------------------------------------------------
+# 1b. 验证码网络错误：给用户明确提示，不暴露上游技术细节
+# ---------------------------------------------------------------------------
+def test_captcha_timeout_has_clear_message(api: Asgi, app):
+    def _raise_timeout(request: httpx.Request):
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    app.state.server_session._transport = httpx.MockTransport(_raise_timeout)
+    res = api.post(f"{API}/server/captcha", json={"url": "http://127.0.0.1:5000"})
+
+    assert res.status_code == 504, res.text
+    body = res.json()
+    assert body["code"] == "CAPTCHA_TIMEOUT"
+    assert body["message"] == "验证码超时，请检查服务器地址与网络后重试。"
+    for technical in ("HTTP 0", "/v1/captchas", "上游超时", "timed out"):
+        assert technical not in body["message"]
+
+
+def test_captcha_unreachable_has_clear_message(api: Asgi, app):
+    def _raise_connect_error(request: httpx.Request):
+        raise httpx.ConnectError("connection refused", request=request)
+
+    app.state.server_session._transport = httpx.MockTransport(_raise_connect_error)
+    res = api.post(f"{API}/server/captcha", json={"url": "http://127.0.0.1:5000"})
+
+    assert res.status_code == 502, res.text
+    body = res.json()
+    assert body["code"] == "CAPTCHA_UNREACHABLE"
+    assert body["message"] == "无法获取验证码，请检查服务器地址与网络后重试。"
+    for technical in ("HTTP 0", "/v1/captchas", "上游不可达", "connection refused"):
+        assert technical not in body["message"]
+
+
+# ---------------------------------------------------------------------------
 # 2. refresh：有效 / 401 失效 / 网络不可达
 # ---------------------------------------------------------------------------
 def test_refresh_valid_then_expired(api: Asgi, app, fake: FakeMoeFlowServer):

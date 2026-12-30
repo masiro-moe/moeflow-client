@@ -56,7 +56,7 @@ npm test
 
 ## 4. 重建前端静态产物
 
-`src/moeflow_client/static/web/` 已包含 0.4.2 的 R32 构建（同日重建）。修改前端需要：
+`src/moeflow_client/static/web/` 已包含 0.4.2 的 R32 构建（同日再次重建，含验证码超时修复）。修改前端需要：
 
 1. 在私有 monorepo `masiro-moe/moeflow` 的 `frontend-v2` 中构建 production 产物（Vite `build` 目录）；
 2. 在本仓库运行：
