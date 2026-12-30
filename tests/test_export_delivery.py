@@ -440,3 +440,66 @@ def test_open_file_errors_and_empty_project(app, api, monkeypatch):
     assert body["opened"] is False and body["path"] == ""
     assert "还没有导出文件" in body["message"]
     assert calls == []
+
+
+# ---------------------------------------------------------------------------
+# 9. R37（2026-12-30）：导出列表如实返回磁盘状态，供「最近导出」区分历史记录
+# ---------------------------------------------------------------------------
+def test_output_list_reports_disk_state_for_recent_history(app, api):
+    """`GET /projects/{pid}/outputs` 返回 file_exists / workspace_saved（只读探测）。
+
+    用户反馈：进入导出时显示一份「实际不在工作区」的导出，点开后却生成文件。
+    后端如实告知工作区副本是否存在，前端才能把历史记录收进可展开列表，并只在
+    用户显式「保存到工作区」时复制文件；列表查询本身绝不补文件。
+    """
+    pid, out = _make_zip_output(api, app, name="磁盘状态测试")
+    oid = out["id"]
+    # POST 返回本次新导出：原文件存在，但尚未保存到工作区
+    assert out["file_exists"] is True
+    assert out["workspace_saved"] is False
+
+    def listed() -> dict:
+        rows = api.get(f"/projects/{pid}/outputs").json()
+        assert len(rows) == 1, rows
+        return rows[0]
+
+    # 刚导出（历史模拟）：只有内部原文件，工作区没有副本
+    state = listed()
+    assert state["file_exists"] is True
+    assert state["workspace_saved"] is False
+    workspace_dir = app.state.storage.root / "exports" / "磁盘状态测试"
+    assert not workspace_dir.exists(), "列表查询不得创建/补出工作区文件"
+
+    # 显式保存到工作区后：两份都存在
+    saved = _save(api, pid, oid)
+    assert saved.status_code == 200, saved.text
+    saved_path = Path(saved.json()["path"])
+    assert saved_path.is_file()
+    state = listed()
+    assert state["file_exists"] is True
+    assert state["workspace_saved"] is True
+
+    # 用户删掉工作区副本（或从未自动保存）：原文件仍在，工作区副本不存在
+    saved_path.unlink()
+    state = listed()
+    assert state["file_exists"] is True
+    assert state["workspace_saved"] is False
+
+    # 再保存一次，然后删掉内部原文件：工作区副本仍在 → 仍可只读打开
+    assert _save(api, pid, oid).status_code == 200
+    row = app.state.db.query_one("SELECT * FROM output WHERE oid = ?", (oid,))
+    original = app.state.storage.root / "exports" / oid / str(row["stored_name"])
+    assert original.is_file()
+    original.unlink()
+    state = listed()
+    assert state["file_exists"] is False
+    assert state["workspace_saved"] is True
+
+    # 连工作区副本也删掉：两份都没有 → 原始文件缺失（前端不提供打开/保存）
+    saved_path.unlink()
+    state = listed()
+    assert state["file_exists"] is False
+    assert state["workspace_saved"] is False
+    # 只读列表查询不能在缺失时偷偷补文件
+    assert not saved_path.exists()
+    assert not original.exists()

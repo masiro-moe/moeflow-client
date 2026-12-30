@@ -10,7 +10,7 @@
   `detect/`（CPU 框选，异步任务 + 确认后写 `source.vertices`）。
 """
 
-__version__ = "0.4.2"
+__version__ = "0.4.3"
 APP_NAME = "MoeFlow Client"
 
 __all__ = ["__version__", "APP_NAME"]

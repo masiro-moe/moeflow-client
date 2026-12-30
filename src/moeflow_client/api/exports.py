@@ -57,6 +57,7 @@ from ..models import API_PREFIX
 from ..storage import StorageManager
 from . import v1views as views
 from .deps import get_db, get_storage, parse_local_id, require_project
+from .export_delivery import output_storage_state
 
 router = APIRouter(tags=["exports"])
 
@@ -316,8 +317,21 @@ def _exports_dir(storage: StorageManager) -> Path:
 # ---------------------------------------------------------------------------
 # 输出记录 → `/v1` Output JSON（同构）
 # ---------------------------------------------------------------------------
-def _output_api(db: Database, row: Any) -> dict[str, Any]:
-    """`Output.to_api()` + `to_api_with_meta()` 的本地同构投影。"""
+def _output_api(
+    db: Database,
+    row: Any,
+    storage: StorageManager | None = None,
+) -> dict[str, Any]:
+    """`Output.to_api()` + `to_api_with_meta()` 的本地同构投影。
+
+    传入 ``storage`` 时附带磁盘状态（只读）：
+
+    * ``file_exists``：原导出文件是否仍存在；
+    * ``workspace_saved``：工作区友好副本 ``exports/<项目名>/<导出文件名>`` 是否存在。
+
+    导出弹窗用它们区分「已保存到工作区可直接打开」与「历史记录尚未保存」，
+    避免把历史记录当作工作区文件、点击时静默复制文件（2026-12-30 用户反馈）。
+    """
     pid = row["pid"]
     project_row = db.query_one("SELECT * FROM project WHERE pid = ?", (pid,))
     if project_row is None:  # pragma: no cover - 外键级联后不应发生
@@ -351,6 +365,14 @@ def _output_api(db: Database, row: Any) -> dict[str, Any]:
     if int(row["status"]) == exporting.OUTPUT_STATUS_SUCCEEDED and row["font_stored_name"]:
         data["font_link"] = (
             f"{API_PREFIX}/exports/{row['oid']}/{row['font_stored_name']}"
+        )
+    if storage is not None:
+        data.update(
+            output_storage_state(
+                storage,
+                str(project_row["name"] or ""),
+                row,
+            )
         )
     return data
 
@@ -764,20 +786,21 @@ def create_project_outputs(
             raise ApiError(500, "OUTPUT_FAILED", f"导出失败：{exc}") from exc
 
     rows = [db.query_one("SELECT * FROM output WHERE oid = ?", (plan["oid"],)) for plan in plans]
-    return [_output_api(db, row) for row in rows if row is not None]
+    return [_output_api(db, row, storage) for row in rows if row is not None]
 
 
 @router.get("/projects/{pid}/outputs")
 def list_project_outputs(
     pid: str,
     db: Database = Depends(get_db),
+    storage: StorageManager = Depends(get_storage),
 ) -> list[dict[str, Any]]:
     """本项目全部导出（新 → 旧）—— 导出弹窗的「最近导出」/进度轮询/结果展示。"""
     require_project(db, pid)
     rows = db.query_all(
         "SELECT * FROM output WHERE pid = ? ORDER BY created_at DESC, oid DESC", (pid,)
     )
-    return [_output_api(db, row) for row in rows]
+    return [_output_api(db, row, storage) for row in rows]
 
 
 @router.get("/exports/{oid}/{stored_name}")

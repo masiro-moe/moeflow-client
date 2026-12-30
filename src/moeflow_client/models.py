@@ -192,6 +192,8 @@ class ProjectOut(BaseModel):
     source_language: str
     target_languages: list[str] = Field(default_factory=list)
     mode: str = "local_only"
+    # 2026-12-30：1 = 本地创建并上传成功的项目（本地项目保留）；0 = 在线项目只读镜像（可清理本地缓存）。
+    uploaded_local: int = 0
     created_at: int
     updated_at: int
     dirty: int = 1
@@ -378,6 +380,10 @@ def project_out(row: Any) -> ProjectOut:
             langs = [str(x) for x in parsed]
     except json.JSONDecodeError:  # pragma: no cover
         langs = []
+    try:
+        uploaded_local = int(row["uploaded_local"] or 0)
+    except (IndexError, KeyError, TypeError, ValueError):
+        uploaded_local = 0
     return ProjectOut(
         pid=row["pid"],
         sid=row["sid"],
@@ -386,6 +392,7 @@ def project_out(row: Any) -> ProjectOut:
         source_language=row["source_language"],
         target_languages=langs,
         mode=row["mode"],
+        uploaded_local=uploaded_local,
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         dirty=row["dirty"],

@@ -56,7 +56,7 @@ npm test
 
 ## 4. 重建前端静态产物
 
-`src/moeflow_client/static/web/` 已包含 0.4.2 的 R32 构建（同日再次重建，含在线镜像/自动化与验证码超时修复）。修改前端需要：
+`src/moeflow_client/static/web/` 已包含 0.4.3 的 R33 构建（含在线字体映射、镜像超时、缓存清理、多图拖拽建项与导出历史修复）。修改前端需要：
 
 1. 在私有 monorepo `masiro-moe/moeflow` 的 `frontend-v2` 中构建 production 产物（Vite `build` 目录）；
 2. 在本仓库运行：
@@ -86,7 +86,7 @@ npm test
 本公开仓库不包含内部便携打包器（会收集 Python/Node 运行时、依赖、可选模型与 psd-studio 的 `node_modules`）。维护者构建 Windows 便携包时：
 
 - 使用内部打包工具，以 `--without-models` 生成**去模型完整包**（含完整 Python runtime / site-packages / 应用 / `static/web` / psd-studio / `node.exe` / 空 `data/`），并剔除第三方依赖自带的 `.onnx` 资源与 source map，确保全包无模型权重、无 `.onnx`、无 `.map`；
-- v0.4.2 起的 GitHub Release 主资产应为该去模型完整包（附带 `.sha256`），不再以覆盖升级包（overlay）替代完整包；模型权重不进入任何公开资产；
+- v0.4.2 起的 GitHub Release 主资产应为该去模型完整包（附带 `.sha256`），不再以覆盖升级包（overlay）替代完整包；同时可提供适用于上一版本客户端的累积补丁；模型权重不进入任何公开资产；
 - 不要把模型权重、`.venv`、`node_modules`、用户数据或测试 fixtures 提交到 Git 或 Release 源码包；
 - 分发二进制包前，随附 Python/Node 及各依赖的许可文件，并重新评估 **PyMuPDF AGPL-3.0** 义务；若包含前端构建，附上前端第三方许可文本；
 - 建议同时提供 `.sha256` 校验文件（Release 资产应单独命名、清晰标注是否含模型）。
@@ -95,7 +95,7 @@ npm test
 
 1. 更新 `src/moeflow_client/__init__.py` 的 `__version__` 与 `pyproject.toml` 的 `version`；
 2. 更新 `CHANGELOG.md` 与 `docs/RELEASE-vX.Y.Z.md`；
-3. 确认 `static/web` 来自对应前端构建（R32 已刷新；`moeflow-build.json` 记录时间与 index 哈希）；
+3. 确认 `static/web` 来自对应前端构建（R33 已刷新；`moeflow-build.json` 记录时间与 index 哈希）；
 4. 运行测试与敏感文件扫描：确认没有模型权重、用户数据、密钥、`.demo`、`.venv`、`node_modules`、`*.map`；
 5. 提交并打 annotated tag；推送 `main` 与 tag；在 GitHub 创建 Release（明确说明资产是可直接运行的**去模型完整客户端**而非覆盖升级包、不含模型、模型下载放置方式与许可/校验方式）；
 6. Release 上传去模型完整包与 `.sha256`，并确认旧 overlay 不再作为主资产；内部/历史 overlay 不替代完整包，不要把模型权重放进任何公开资产；

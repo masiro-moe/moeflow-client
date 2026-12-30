@@ -205,6 +205,33 @@ def _workspace_primary_file(storage: StorageManager, project_name: str, row: Any
     return dest
 
 
+def output_storage_state(
+    storage: StorageManager,
+    project_name: str,
+    row: Any,
+) -> dict[str, bool]:
+    """导出记录的磁盘状态（只读；绝不创建文件/目录，供导出弹窗「最近导出」判定）。
+
+    - ``file_exists``：原导出文件 ``exports/<oid>/<stored_name>`` 是否存在；
+    - ``workspace_saved``：面向用户的工作区副本
+      ``exports/<项目名>/<导出中文文件名>`` 是否存在。
+
+    旧导出可能只有原文件、没有工作区副本（如 Round24 自动保存到工作区之前的记录）。
+    前端据此只把工作区里已有文件的记录当作可直接打开；未保存的历史记录须由用户显式
+    「保存到工作区」，避免点「打开所在目录」时静默补文件、看起来像自动重新导出。
+    """
+    try:
+        _output_file(storage, row)
+        file_exists = True
+    except ApiError:
+        file_exists = False
+    try:
+        workspace_saved = _workspace_primary_file(storage, project_name, row) is not None
+    except ApiError:  # pragma: no cover - 项目名已安全化，正常不会触发
+        workspace_saved = False
+    return {"file_exists": file_exists, "workspace_saved": workspace_saved}
+
+
 def _primary_export_file(storage: StorageManager, project_name: str, row: Any) -> Path | None:
     """导出的主文件：优先工作区投递副本，其次原导出文件；都限定在 exports 根内。"""
     workspace = _workspace_primary_file(storage, project_name, row)

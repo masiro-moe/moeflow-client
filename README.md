@@ -1,9 +1,9 @@
 # MoeFlow Client（萌翻 MoeFlow 桌面客户端）
 
 > **本地优先的漫画翻译工作台**：离线项目、OCR、LLM 翻译/校对、嵌字、PSD 导出与涂白；数据默认留在你的电脑。
-> A local-first manga translation desktop client for Windows. Version **0.4.2** (R32 fix release; same-day rebuilt again with the online-mirror, automation and captcha-timeout fixes).
+> A local-first manga translation desktop client for Windows. Version **0.4.3** (R33 feature release: online font recognition, large-project mirror refresh, local cache cleanup, multi-image projects and export-history fix).
 
-[组织 masiro-moe](https://github.com/masiro-moe) · [Releases](https://github.com/masiro-moe/moeflow-client/releases) · [模型下载与许可](docs/models/README.md) · [0.4.2 发布说明](docs/RELEASE-v0.4.2.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
+[组织 masiro-moe](https://github.com/masiro-moe) · [Releases](https://github.com/masiro-moe/moeflow-client/releases) · [模型下载与许可](docs/models/README.md) · [0.4.3 发布说明](docs/RELEASE-v0.4.3.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
 
 > **本仓库不包含模型权重、用户数据、演示数据、测试用真实页面/字体库或任何密钥；GitHub Release 提供的去模型完整客户端同样不含模型权重。** 客户端源码以 MIT 许可发布；第三方依赖、前端构建产物、字体与模型适用各自许可，详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 >
@@ -11,22 +11,18 @@
 
 ---
 
-## 0.4.2 更新摘要（R32）
+## 0.4.3 更新摘要（R33）
 
-本版是 **0.4.1 的修正版**（同日再次重建，版本号保持 0.4.2；此前同日重建已删除 DirectML 可用时的绿色提示框并修复登录验证码超时，本次重建修复在线项目镜像刷新、同步状态与自动化加载），主要变化：
+本版是 **0.4.2 的功能更新版**，包含本轮 5 项改进与修复，以及此前 0.4.2 的全部累积修复（登录验证码超时、在线镜像刷新/同步状态/自动化加载、上传提速、回滚规则、同步安全等）。主要变化：
 
-- **在线项目镜像 / 自动化修复**：修复 `local-mirror/prepare` 在旧式 `source.sid` 映射下重复按 rank 插入原文、触发 `UNIQUE constraint failed: source.fid, source.rank` 返回 HTTP 500 的问题；镜像刷新与后台 pull 写入串行化，兼容两种 source 映射并补齐映射表。打开在线项目时先复用已有本地镜像，补齐缺失页/原文；同步状态条使用真实的 `/workspace/online-lookup`，并在远端 counts/remote_cursor 变化时刷新；自动化条不再因刷新失败被整块禁用，`/automation/options` 避免重复探测本地 OCR 并缓存，加载时间从 10~18 秒降至首次约 4~6 秒、之后约毫秒级。
-- **登录验证码超时修复**：前端本地接口等待上限与后端 60 秒上游超时对齐——验证码/登录态刷新 70 秒，登录/上传预检/创建上传会话/回滚 140 秒，上传目标列表 200 秒。慢网络下验证码最终返回 200 时不再被前端抢先判为超时；上游真正超时显示“验证码超时，请检查服务器地址与网络后重试。”，连接失败显示“无法获取验证码，请检查服务器地址与网络后重试。”，不再暴露 `HTTP 0`/路径/异常等技术细节。
-- **回滚按钮新规则**：只有上传成功后 10 分钟内、本地没有改动、线上协作没有新修改时，回滚按钮才显示且可回滚；超时、本地编辑、待同步、线上修改或服务端 blockers 都会自动取消回滚。错误响应保留 HTTP 状态、业务码、blockers 与提示。
-- **上传同步提速**：原文/译文改为批量接口、首次上传去掉冗余清理、图片 3 路有界并发；20 页基准 **227.15s / 408 请求 → 42.03s / 68 请求（约 5.4×）**。修复带校对/选定译文 PUT 漏导入头导致 409 的旧缺陷。
-- **生成式修图 GPU**：根因是 DirectML 不支持 LaMa FFC 的 5 维 MatMul；新增权重不变的图变换兼容模型 `lama-manga_fp16_dml.onnx`。`auto` 在 DML provider 与兼容模型都可用时优先 GPU，初始化/推理失败自动回退 CPU。设置页顶部蓝色提示框、以及 DirectML 可用时的绿色提示框均已删除（警告/错误/回退提示保留）。
-- **字体识别**：默认从系统字体目录（Windows `%WINDIR%\\Fonts`）与当前用户字体目录读取候选，不再依赖 Gakusan 或 `F:` 测试目录；旧 Gakusan 双目录仅作为显式环境变量的可选兼容路径。
-- **在线项目图片 / 头像**：修复客户端打开线上项目时图片、用户头像、团队头像加载失败（Cloudflare 对客户端本地 Referer 返回 403）；客户端本地 HTML 使用 `Referrer-Policy: no-referrer`，`/storage` 反代剥离 Referer/Origin，前端将 `/storage/...` 绝对地址归一为同源反代。
-- **登录身份显示**：登录后侧栏左下角与「上传与同步」账号卡、页面顶栏显示线上用户名与真实头像；未登录/离线仍显示本地译者。
-- **同步安全修复**：修复打开线上项目时 `manual_sync` 把本地只读镜像误当“未上传本地项目”自动重传、覆盖线上原图的问题（入队/对账/推送三层防护）。**旧客户端 0.4.1 及更早版本仍含该风险，请尽快升级；升级前不要用旧客户端打开线上项目做验证。**
-- 版本号统一为 **0.4.2**（`moeflow_client.__version__` 与 `pyproject.toml`；前端 1.2.1）。
+- **在线项目「嵌字模式 → 识别字体」**：线上原文 ID 先经本地 `online-lookup` 映射为镜像 `s_<ULID>`，并带上面板当前显示的原文；不再出现“原文 ID 必须是 `s_<ULID>`”。镜像映射尚未就绪时提示等待刷新，而不是把线上 ID 直接交给本地引擎。
+- **大项目镜像刷新**：`prepareOnlineLocalMirror` 专用超时由默认 30 秒提高到 **600 秒**；27 页项目实测约 65~84 秒完成，不再误报“无法连接本地客户端服务或线上服务器”。真正超时时显示明确的“请求超时”文案。
+- **「上传与同步」清理本地缓存**：在线项目的本地只读镜像右侧新增「清理本地缓存」，第一次点只进入确认态、**再点一次才清理**；只删本机镜像缓存，不影响线上项目与图片；本地上传项目不显示按钮。
+- **「新建本地项目」多选图片拖拽建项**：同一虚线框支持一次多选 / 拖入多张图片，按自然文件名序成页，默认取首张图片名作项目名；创建后批量导入，可追加 / 移除 / 清空；导入完全失败时回滚新建的空项目；EPUB / PDF / ZIP / TXT 原有流程不变，图片与文档不可混合导入。
+- **导出弹窗「最近导出」历史记录修复**：本地导出列表新增只读磁盘状态 `file_exists` / `workspace_saved`；「最近导出」主列表只显示工作区已有副本的导出，未保存或原始文件缺失的历史记录默认收进可展开的「查看历史导出」。未保存记录需显式点「保存到工作区」（只复制已有文件，**不会重新生成导出**）；原始文件已缺失的记录明确标注不可用。打开导出、切换导出内容、点击已保存记录的「打开所在目录」都不会创建导出。
+- **版本与兼容**：客户端版本 **0.4.3**（`__version__` 与 `pyproject.toml`），前端保持 **1.2.1**；继续包含此前 0.4.2 的全部修复。含模型完整客户端仍只通过正式分发渠道提供。
 
-更早的 0.4.1（R31）能力——生成式修图算力设置、导出浏览显示偏好持久化、掩膜确认弹窗、流程预设/提示词修复等——以及 0.4.0 的界面/导出能力（R27–R30）一并包含。详见 [0.4.2 发布说明](docs/RELEASE-v0.4.2.md)、[0.4.1 发布说明](docs/RELEASE-v0.4.1.md) 与 [CHANGELOG](CHANGELOG.md)。
+更早的 0.4.2（R32）能力——回滚规则、上传提速、生成式修图 GPU、字体识别默认行为、在线图片/头像、登录身份、同步安全、验证码超时与在线镜像/自动化修复——以及 0.4.1（R31）、0.4.0 的界面/导出能力一并包含。详见 [0.4.3 发布说明](docs/RELEASE-v0.4.3.md)、[0.4.2 发布说明](docs/RELEASE-v0.4.2.md)、[0.4.1 发布说明](docs/RELEASE-v0.4.1.md) 与 [CHANGELOG](CHANGELOG.md)。
 
 ## 这是什么
 
@@ -51,7 +47,7 @@ MoeFlow Client 是 MoeFlow 的 Windows 桌面客户端：用 Python（FastAPI）
 - **本地框选**：RT-DETRv2 comic text & bubble detector；异步任务，结果确认后写回文本框。
 - **本地 LLM**：Ollama / OpenAI 兼容端点（配置目录另含多家厂商默认值）；模型、参数、API Key 只存本机，可测试连接。
 - **字体与嵌字**：本地字体库管理、按框字体、字体替换方案、字体识别（假名/汉字候选）；字体识别默认使用系统/用户字体目录，**不需要 Gakusan 字体**（旧 Gakusan 双目录仅作显式环境变量兼容路径，见下文）。
-- **导出**：LabelPlus txt（原文 / 每语言译文）、ZIP 合并包、PSD 分层包（通过本机 Node.js 调用 `tools/psd-studio` CLI）。
+- **导出**：LabelPlus txt（原文 / 每语言译文）、ZIP 合并包、PSD 分层包（通过本机 Node.js 调用 `tools/psd-studio` CLI）。客户端本地导出后自动保存到工作区 exports；「最近导出」区分工作区已有文件与历史记录，未保存的历史记录须显式「保存到工作区」（只复制、不重新生成），原始文件缺失的旧记录会明确标注。
 - **导出浏览与涂白**：可预览每页分层结果；支持 Safe 涂抹、hybrid 方法层、逐框图层管理/排序/显隐、生成式重涂（LaMa-Manga，实验性，可设算力）；PSD 导出按图层状态输出。
 - **本地数据目录可迁移**：可在客户端设置里修改数据目录，重启生效；空目标目录会复制现有数据，已有工作区可直接使用。
 
@@ -112,7 +108,7 @@ cd ..\..
 
 ## 模型下载与许可（摘要）
 
-模型**不随仓库或 GitHub Release 分发**。完整下载地址、修订、大小、SHA-256、目录结构与校验命令见 **[docs/models/README.md](docs/models/README.md)**；也可直接运行 `.\scripts\download_models.ps1` 下载并校验。GitHub Release v0.4.2 提供的是**去模型完整客户端**（含 runtime / 界面 / PSD，可直接解压运行，但不含任何模型权重）；含模型的完整便携包仍只通过正式分发渠道提供。使用 GitHub 去模型完整版时，请把下载好的模型按文档目录结构放到客户端根目录 `models/` 后重启（详见下文“版本、发布与校验”）。
+模型**不随仓库或 GitHub Release 分发**。完整下载地址、修订、大小、SHA-256、目录结构与校验命令见 **[docs/models/README.md](docs/models/README.md)**；也可直接运行 `.\scripts\download_models.ps1` 下载并校验。GitHub Release v0.4.3 提供的是**去模型完整客户端**（含 runtime / 界面 / PSD，可直接解压运行，但不含任何模型权重）；含模型的完整便携包仍只通过正式分发渠道提供。使用 GitHub 去模型完整版时，请把下载好的模型按文档目录结构放到客户端根目录 `models/` 后重启（详见下文“版本、发布与校验”）。
 
 | 模型 | 用途 | 许可 | 上游 |
 | --- | --- | --- | --- |
@@ -177,8 +173,8 @@ moeflow-client/
 ├─ scripts/                            # 演示数据、前端安装、冒烟、E2E、模型下载、DML 兼容模型生成
 ├─ tests/                              # pytest 测试（部分需自备模型/真实素材，缺则 skip）
 ├─ docs/
-│  ├─ RELEASE-v0.4.2.md                # 当前发布说明
-│  ├─ RELEASE-v0.4.1.md                # 历史发布说明
+│  ├─ RELEASE-v0.4.3.md                # 当前发布说明
+│  ├─ RELEASE-v0.4.2.md / RELEASE-v0.4.1.md # 历史发布说明
 │  ├─ ARCHITECTURE.md / DEVELOPMENT.md # 架构与开发说明
 │  ├─ models/                          # 模型下载表、许可与来源（不含权重）
 │  └─ licenses/                        # 构建产物字体（OFL）与前端直接依赖许可表
@@ -213,7 +209,7 @@ npm test
 
 ### 前端静态构建
 
-`src/moeflow_client/static/web/` 已包含 0.4.2 的 R32 前端构建（同日再次重建，含在线镜像/自动化与验证码超时修复，不含 `.map`），可直接运行。若要从源码重建：
+`src/moeflow_client/static/web/` 已包含 0.4.3 的 R33 前端构建（含在线字体映射、镜像超时、缓存清理、多图拖拽建项与导出历史修复，不含 `.map`），可直接运行。若要从源码重建：
 
 1. 在 monorepo（`masiro-moe/moeflow`，私有）中构建 `frontend-v2`，得到 `build/`；
 2. 在客户端仓库执行：
@@ -240,15 +236,15 @@ npm test
 
 ## 版本、发布与校验
 
-- 当前版本：**0.4.2**（R32 修正版；同日再次重建，修复在线镜像/自动化与登录验证码超时，版本号保持 0.4.2）。
-- 发布说明：[docs/RELEASE-v0.4.2.md](docs/RELEASE-v0.4.2.md)；历史版本：[0.4.1 发布说明](docs/RELEASE-v0.4.1.md)；变更记录：[CHANGELOG.md](CHANGELOG.md)。
-- **v0.4.2 Release 资产**：
-  - `MoeFlow-R15-win-x64-nomodels.zip`（**249,558,609 B / 238.0 MB**；SHA-256 `a5b847dd574171cd57b53ada7c2434d84b7300349401788cf39660a21fe2bc29`）—— **v0.4.2 去模型完整客户端**，解压后即可直接运行（不是仅覆盖升级包）：含完整便携 Python 3.11 runtime 与 site-packages、应用、最终 R32 前端 `static/web`（1.2.1，含在线镜像/自动化与验证码超时修复）、psd-studio 与 `node.exe`、空 `data/`；**不含任何模型权重（无 `.onnx`）**。为满足去模型要求，也剔除了第三方依赖自带的 `.onnx` 资源与 psd-studio 第三方 source map（详见包内 `使用说明.txt`）。解压后双击 `启动 MoeFlow 测试版.cmd`；无需系统 Python/Node。同名 `.sha256` 随 Release 提供。
-  - `MoeFlow-R15-patch-r32-online-mirror-fix.zip`（**976,212 B / 0.93 MB**；SHA-256 `824e6246193f7915f1da26c6d0c0d69019f442888418ede68aa12fd506401e79`）—— **适用于此前 v0.4.2 构建的累积覆盖更新小补丁**（含在线镜像/自动化修复与上一轮验证码超时修复）：只含相关 `server_session.py`、`online_bridge.py`、`pull_sync.py`、`api/automation.py` 及对应 `.pyc`、新前端 `index.html`/主资源/`moeflow-build.json`、`BUILD-INFO.json` 与 `使用说明.txt`，不含 runtime/tools/data/模型权重；解压覆盖到客户端根目录即可，无数据迁移。适用于原始 v0.4.2 去模型包（SHA-256 `7d4b7810…`）、原始含模型完整包（SHA-256 `ccd0ab0f…`）以及上一轮验证码修复版（SHA-256 `3aa9d0d3…`）。新用户或 0.4.1 及更早用户请直接下载完整包。同名 `.sha256` 随 Release 提供。
+- 当前版本：**0.4.3**（R33 功能更新版；含在线字体映射、镜像超时、缓存清理、多图拖拽建项与导出历史修复）。
+- 发布说明：[docs/RELEASE-v0.4.3.md](docs/RELEASE-v0.4.3.md)；历史版本：[0.4.2 发布说明](docs/RELEASE-v0.4.2.md)、[0.4.1 发布说明](docs/RELEASE-v0.4.1.md)；变更记录：[CHANGELOG.md](CHANGELOG.md)。
+- **v0.4.3 Release 资产**（历史 v0.4.2 Release 保留不变，不覆盖）：
+  - `MoeFlow-R15-win-x64-nomodels.zip`（**231,311,506 B / 220.6 MB**；SHA-256 `217282a7ed4c67740e9e41fbec0b583923c167a0fd02c73ce576f325c0d72acb`）—— **v0.4.3 去模型完整客户端**，解压后即可直接运行（不是仅覆盖升级包）：含完整便携 Python 3.11 runtime 与 site-packages、应用、最终 R33 前端 `static/web`（1.2.1，含导出历史修复与 R33 全部功能）、psd-studio 与 `node.exe`、空 `data/`；解压后 10,086 个文件 / 641,481,542 B（611.8 MB）；**不含任何模型权重（无 `.onnx`）**。为满足去模型要求，也剔除了第三方依赖自带的 `.onnx` 资源与 psd-studio 第三方 source map（详见包内 `使用说明.txt`）。解压后双击 `启动 MoeFlow 测试版.cmd`；无需系统 Python/Node。同名 `.sha256` 随 Release 提供。
+  - `MoeFlow-R15-patch-r33-v0.4.3.zip`（**1,676,278 B / 1.60 MB**；SHA-256 `c14d733928e1b4ddba3e9fa0f26494b3e629dfe9da2efa55d9f2d0d350fac4a9`）—— **适用于此前任意 v0.4.2 客户端、累积升级到 v0.4.3 的覆盖更新小补丁**：包含 0.4.2 的全部累积修复与本轮 5 项改进（在线字体映射、600 秒镜像超时、清理本地缓存、多图拖拽建项、导出历史修复）。只含相关应用源码与 `.pyc`（`__init__.py`、`models.py`、`api/exports.py`、`api/export_delivery.py`、`api/automation.py`、`server_session.py`、`upload/online_bridge.py`、`upload/pull_sync.py`）、新前端 `index.html`/`moeflow-build.json`/新增资源、`BUILD-INFO.json`、`使用说明.txt`、升级说明与清单，共 25 个文件；不含 runtime/tools/data/模型权重；解压覆盖到客户端根目录即可，无数据迁移；旧前端资源残留无害。可用基线：原始 v0.4.2 去模型包（SHA-256 `7d4b7810…`）、原始含模型完整包（`ccd0ab0f…`）、验证码修复版（`3aa9d0d3…`）、在线镜像修复版（`a5b847dd…`）。新用户或 0.4.1 及更早用户请直接下载 v0.4.3 完整包。同名 `.sha256` 随 Release 提供。
   - 模型不在包内：OCR / 框选 / 生成式重绘需按 [docs/models/README.md](docs/models/README.md) 下载并放到解压目录的 `models/`，或使用正式分发渠道的**含模型完整包**。R32 的 DirectML 兼容模型也不在包内：CPU 可用，GPU 需自备或按 `scripts/build_lama_dml.py` 生成。
   - GitHub 自动生成的 Source code (zip/tar.gz)：源码，**不含模型权重**。
-  - **含模型完整客户端** `MoeFlow-R15-win-x64.zip`（约 722.4 MB，含 OCR/框选/LaMa 与 R32 DML 兼容模型）**不随 GitHub 发布**；请通过正式分发渠道获取。**请勿把含模型的完整包上传到公开 Release。** 本轮修复未重新导出含模型完整包；此前 v0.4.2 含模型包可直接应用上述累积小补丁。
-  - 历史说明：R31→R32 的旧无模型覆盖升级包 `MoeFlow-R15-patch-r32-nomodels.zip` 与上一轮的 `MoeFlow-R15-patch-r32-timeout-fix.zip` 已从本 Release 移除；当前提供的累积补丁已包含验证码超时修复与在线镜像/自动化修复。
+  - **含模型完整客户端** `MoeFlow-R15-win-x64.zip`（约 722.4 MB，含 OCR/框选/LaMa 与 R32 DML 兼容模型）**不随 GitHub 发布**；请通过正式分发渠道获取。**请勿把含模型的完整包上传到公开 Release。** 本轮未重新导出含模型完整包；此前 v0.4.2 含模型包可直接应用 `MoeFlow-R15-patch-r33-v0.4.3.zip` 升级到 0.4.3。
+  - 历史说明：v0.4.2 Release 仍保留原资产（`MoeFlow-R15-win-x64-nomodels.zip`、`MoeFlow-R15-patch-r32-online-mirror-fix.zip` 等）供旧版用户使用；当前 v0.4.3 Release 不修改该 Release。
 - **模型校验**：每个模型的大小与 SHA-256 在 [docs/models/README.md](docs/models/README.md)；`scripts/download_models.ps1` 会自动校验，或使用 `Get-FileHash -Algorithm SHA256` / `sha256sum` 对照。校验失败时不要使用该模型。
 - 本仓库以**源码**为主，并在 GitHub Release 提供可直接运行的**去模型完整客户端**；当前未对可执行文件签名，GitHub tag 也未做 GPG 签名。请以本仓库与 GitHub Release 页面为准，警惕其他来源的二次打包。
 - 请勿在公开 issue 中粘贴令牌、Cookie、服务器地址、工作区数据或含个人信息的截图。
@@ -276,9 +272,9 @@ npm test
 
 ## English summary
 
-**MoeFlow Client** is a local-first manga translation desktop client for Windows (Python/FastAPI + pywebview/WebView2 + a React frontend build). It supports offline projects, image import, box editing, local OCR (PP-OCRv6 + Korean), RT-DETRv2 text detection, local/Ollama/OpenAI-compatible LLM workflows, translation/proofreading/typesetting modes, LabelPlus/ZIP/PSD export, whiten/overlay tools, and optional sync/upload to a configured MoeFlow server. Version **0.4.2** is the R32 fix release of 0.4.1 (same-day rebuilt).
+**MoeFlow Client** is a local-first manga translation desktop client for Windows (Python/FastAPI + pywebview/WebView2 + a React frontend build). It supports offline projects, image import, box editing, local OCR (PP-OCRv6 + Korean), RT-DETRv2 text detection, local/Ollama/OpenAI-compatible LLM workflows, translation/proofreading/typesetting modes, LabelPlus/ZIP/PSD export, whiten/overlay tools, and optional sync/upload to a configured MoeFlow server. Version **0.4.3** is the R33 feature release (online font-recognition ID mapping, 600 s large-project mirror refresh, local cache cleanup, multi-image drag-and-drop projects, and export-history fixes), and includes all 0.4.2 fixes.
 
-- **Model weights are NOT included in this repository or in the GitHub Release.** The v0.4.2 GitHub Release ships a full, ready-to-run **no-model** Windows client (portable Python runtime, frontend, PSD toolchain) — extract and run; download OCR/detection/generative models from the official Hugging Face URLs in [`docs/models/README.md`](docs/models/README.md), verify SHA-256 and place them under `models/`, or use the official model-inclusive package distributed through official channels. RT-DETRv2 / PP-OCR models are Apache-2.0; LaMa-Manga is Apache-2.0 along its ONNX chain with an AnimeMangaInpainting MIT declaration (experimental; training-data provenance needs legal review before commercial use).
+- **Model weights are NOT included in this repository or in the GitHub Release.** The v0.4.3 GitHub Release ships a full, ready-to-run **no-model** Windows client (portable Python runtime, frontend, PSD toolchain) — extract and run; download OCR/detection/generative models from the official Hugging Face URLs in [`docs/models/README.md`](docs/models/README.md), verify SHA-256 and place them under `models/`, or use the official model-inclusive package distributed through official channels. The v0.4.2 GitHub Release remains available for older builds. RT-DETRv2 / PP-OCR models are Apache-2.0; LaMa-Manga is Apache-2.0 along its ONNX chain with an AnimeMangaInpainting MIT declaration (experimental; training-data provenance needs legal review before commercial use).
 - **Licensing is mixed**: client code is MIT, psd-studio is ISC, the frontend build is MIT with bundled third-party JS under their own licenses (Font Awesome icons are CC-BY-4.0 AND MIT; the bundled ABeeZee font is OFL-1.1), and **PyMuPDF is AGPL-3.0 or commercial**. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 - The web/backend monorepo [`masiro-moe/moeflow`](https://github.com/masiro-moe/moeflow) is private. This repository can run offline; online sync requires access to a MoeFlow server you configure.
 - This repository publishes source; the GitHub Release also provides an unsigned, non-code-signed no-model portable client (the tag is not GPG-signed). Do not expose the local client port to untrusted networks, and never commit your data directory, tokens, models, or user assets.

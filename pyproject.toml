@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "moeflow-client"
-version = "0.4.2"
+version = "0.4.3"
 description = "萌翻 MoeFlow 桌面客户端（P0 离线工作区 + P1 /api 反代与上传编排 + P2 本地 LLM 与 CPU 框选）"
 requires-python = ">=3.11"
 dependencies = [
