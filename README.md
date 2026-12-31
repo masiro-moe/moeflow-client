@@ -1,7 +1,7 @@
 # MoeFlow Client（萌翻 MoeFlow 桌面客户端）
 
 > **本地优先的漫画翻译工作台**：离线项目、OCR、LLM 翻译/校对、嵌字、PSD 导出与涂白；数据默认留在你的电脑。
-> A local-first manga translation desktop client for Windows. Version **0.4.5** (R35 client-only release: online-project list pagination/search/real totals/status tabs, context restore, faster online-project entry with lazy mirror refresh, in-place silent refreshes, and self-write echo suppression).
+> A local-first manga translation desktop client for Windows. Version **0.4.5** (R35 online-project UX + R40 cumulative fixes: online source-direction mirrored locally, font recognition prewarm, and per-weight Chinese replacement fonts, synced across client, web frontend and online backend; version unchanged).
 
 [组织 masiro-moe](https://github.com/masiro-moe) · [Releases](https://github.com/masiro-moe/moeflow-client/releases) · [模型下载与许可](docs/models/README.md) · [0.4.5 发布说明](docs/RELEASE-v0.4.5.md) · [0.4.4 发布说明](docs/RELEASE-v0.4.4.md) · [0.4.3 发布说明](docs/RELEASE-v0.4.3.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
 
@@ -11,9 +11,14 @@
 
 ---
 
-## 0.4.5 更新摘要（R35，仅客户端在线项目）
+## 0.4.5 更新摘要（R35 在线项目体验 + R40 横竖排/字体字重替换累积修正）
 
-本版**只更新桌面客户端的在线项目体验**；网页版前端、线上后端与线上数据均未修改或部署。主要变化：
+**R35 原始发布**更新桌面客户端在线项目体验；**2026-12-31 晚以同一版本号 0.4.5 追加 R40 累积修正**，已同步到线上网页前端、线上后端与客户端（线上数据未改）：
+- **在线项目横竖排修复**：嵌字模式切换横排/竖排不再向线上发送无字段 PUT，改为写本机在线镜像（`source-direction`，`dirty=0`、不进 outbox、不触达线上），刷新/重进由 `online-lookup.sourceDirections` 恢复；手动方向仅存本机。
+- **字体识别预热**：进入嵌字/聚焦框时后台预热本地字体库索引；fontTools timestamp 警告为无害提示。
+- **字体替换方案按原文+字重分别映射不同中文替换字体**：每个原文可选全部字重或指定一档；同桶可多原文，不同桶可选不同中文替换字体。已验证 `antique + 粗黑MB101 + BBB中黑（字重留空=全部）→ 中黑`、`仅新黑 H → 粗黑`，新黑其它字重不命中。
+
+R35 主要变化：
 
 - **在线项目列表可完整浏览**：团队 / 项目集 / 项目三层改用服务端分页（每页 20 / 20 / 12），读取 `x-pagination-count` 展示真实总数；每层搜索框（约 300ms 防抖）；项目层新增「进行中 / 已完结」标签页（服务端 `status` 过滤，默认进行中）。已完结项目不再占用进行中的分页名额，三层都可以翻页/搜索查看全部条目；快速切换或输入时会取消/忽略过期请求。
 - **返回列表保留上下文**：从客户端在线项目进入工作区再返回，会恢复原来的团队、项目集、页码、搜索词和状态标签；先用 sessionStorage 缓存页立即显示，再后台刷新（SWR）。
@@ -22,7 +27,7 @@
 - **自身写入回声抑制**：客户端 `/api` 直写线上成功后记录 `online_manual_write`；下行同步在 8 秒 grace 内识别为自己的写入并暂缓全量拉取，避免「自己编辑 → 全量拉取 → 刷新工作区」反馈环。后端 `refresh_mirror` 增加同项目单飞，并发 prepare 共享一次执行。
 - **同步状态显示修正**：自动化产物写回队列（`online_outbox`）的失败/需处理项不再把整体状态变成红色「同步异常」；下行同步健康时仍显示「已同步」，失败项以琥珀色「自动化失败 N」单独提示（不影响线上同步，可在「自动化限速」中重试或丢弃）。状态条 tooltip 把「全量拉取 F 次」与「轻量探测 P 次」分开显示，不再把轻量探测次数写成「共 N 次拉取」。页面隐藏/最小化时心跳发送 `active:false`，暂停只读在线镜像的快速探测，回到前台立即恢复。
 - **自动化范围导出修复**：自动化范围选「已选 / 本页 / 章节」时，PSD 自动导出只包含所选页（ZIP 或 PSD 文件夹均按范围裁剪）；此前自动化步骤按范围执行，但自动导出仍导出整本。使用独立选择范围记录（文件名如 `<项目> - 已选 3 页 - PSD.zip`），不会覆盖整本或真实章节导出；同一组页面重导仍覆盖同一份。
-- **版本与发布**：客户端版本 **0.4.5**（`__version__` / `pyproject.toml`），前端构建 `index-BgO9jfsz.js`（客户端 `/ui` 版 index sha256 `4613446f…c345`）；GitHub Release 提供去模型完整包与适用于 v0.4.4 的 app 覆盖补丁；**未重新导出含模型完整包**。
+- **版本与发布**：客户端版本 **0.4.5**（`__version__` / `pyproject.toml`；**沿用 0.4.5，不升 0.4.6**），前端构建 `index-CqENYLiq.js`（客户端 `/ui` 版 index sha256 `76f08cb1…dcbe`）；GitHub Release 提供去模型完整包与适用于 v0.4.4 的 app 覆盖补丁（均含 R35 + R40 累积修正）；**未重新导出含模型完整包**。
 
 本版未包含（后续迭代）：无独显机器自动/GPU 模式的硬件回退修复（请在设置中选 CPU 规避）、自动化生成式的 LLM 判断、在线后端的增量同步协议；镜像 prepare 仍持有写锁完成整次刷新。详见 [0.4.5 发布说明](docs/RELEASE-v0.4.5.md)。
 
@@ -239,7 +244,7 @@ npm test
 
 ### 前端静态构建
 
-`src/moeflow_client/static/web/` 已包含 0.4.5 的 R35 前端构建（含客户端在线项目列表分页/搜索/状态标签/上下文恢复、在线工作区原地刷新与懒镜像准备、同步状态区分自动化失败与同步错误、自动化已选范围导出，以及 0.4.4 的字体字重、PSD 逐框结构、自动化涂白/已选、在线项目 PSD 本地镜像导出等全部累积改动，不含 `.map`），可直接运行。若要从源码重建：
+`src/moeflow_client/static/web/` 已包含 0.4.5 的 R35 + R40 前端构建（含 R35 的客户端在线项目列表分页/搜索/状态标签/上下文恢复、在线工作区原地刷新与懒镜像准备、同步状态区分自动化失败与同步错误、自动化已选范围导出；R40 的在线项目横竖排本机镜像恢复、字体识别预热与字体方案按原文+字重替换；以及 0.4.4 及更早的全部累积改动，不含 `.map`），可直接运行。当前 index 引用 `index-CqENYLiq.js`（index sha256 `76f08cb1…dcbe`）。若要从源码重建：
 
 1. 在 monorepo（`masiro-moe/moeflow`，私有）中构建 `frontend-v2`，得到 `build/`；
 2. 在客户端仓库执行：
@@ -266,14 +271,14 @@ npm test
 
 ## 版本、发布与校验
 
-- 当前版本：**0.4.5**（R35 仅客户端在线项目体验，含同步状态显示修正；在线项目列表分页/搜索/真实总数/状态标签/上下文恢复、进出项目懒镜像与原地刷新、`/api` 手工写 self-write 抑制与 prepare 单飞；网页版与线上后端未改动）。
+- 当前版本：**0.4.5**（R35 在线项目体验 + R40 累积修正：在线项目横竖排写本机镜像、字体识别预热、字体方案按原文+字重分别映射不同中文替换字体；R40 已同步客户端、线上网页前端与线上后端，线上数据未改；版本号沿用 0.4.5）。
 - 发布说明：[docs/RELEASE-v0.4.5.md](docs/RELEASE-v0.4.5.md)；历史版本：[0.4.4 发布说明](docs/RELEASE-v0.4.4.md)、[0.4.3 发布说明](docs/RELEASE-v0.4.3.md)、[0.4.2 发布说明](docs/RELEASE-v0.4.2.md)、[0.4.1 发布说明](docs/RELEASE-v0.4.1.md)；变更记录：[CHANGELOG.md](CHANGELOG.md)。
 - **v0.4.5 Release 资产**（历史 v0.4.2 / v0.4.3 / v0.4.4 Release 保留不变，不覆盖）：
-  - `MoeFlow-R15-win-x64-nomodels.zip`（**231,437,192 B / 约 220.7 MB**；SHA-256 `5645fedd68756df2686716ffef329d20f90c0f144c824b81c211def7706cc53f`）—— **v0.4.5（修正版）去模型完整客户端**：完整便携 runtime、应用 0.4.5、最终 R35 前端（客户端 `/ui` 版 `index-BgO9jfsz.js`，index sha256 `4613446fe176713d75815071b86ac68612519efc0158e843e70d7c9173d4c345`）、psd-studio、node.exe、空 `data/`；解压后 10,085 个文件 / 641,878,301 B（612.1 MB）；无任何 `.onnx`/模型权重、无用户数据、无 `.map`。解压后双击 `启动 MoeFlow 测试版.cmd`；同名 `.sha256` 随 Release 提供。
-  - `MoeFlow-R15-patch-r35-v0.4.5.zip`（**1,442,742 B / 约 1.38 MB**；SHA-256 `57d0c3581450fc0ec74c074f9791235d3ec2cbc2e93c5beacd3677291f062bb0`）—— **v0.4.4 → v0.4.5（修正版）的 app 文件夹一键覆盖包**（去模型已验证；含模型如为官方 v0.4.4 包同样为覆盖文件）：解压覆盖到客户端根目录即可升级到 0.4.5，保留 `data/`；不适用于 v0.4.3 及更早版本。共 20 个覆盖文件（修改后的 `app/moeflow_client` 源码/相关 `.pyc`、最终前端静态资源、`BUILD-INFO.json`、`使用说明.txt`）加升级说明/overlay 清单；无 `runtime/`、`models/`、`data/`、模型权重；旧前端资源残留无害。同名 `.sha256` 随 Release 提供。
+  - `MoeFlow-R15-win-x64-nomodels.zip`（**231,443,040 B / 约 220.7 MB**；SHA-256 `ea5c45a8e5e78be25c2f3a7a1f353da942382cdd1a807611b426654b24753c50`）—— **v0.4.5（R35 + R40 累积修正）去模型完整客户端**：完整便携 runtime、应用 0.4.5、最终 R35 + R40 前端（客户端 `/ui` 版 `index-CqENYLiq.js`，index sha256 `76f08cb16c899bc3a9a00ba049da70aadb2899d65069609f6a895adc4a47dcbe`）、psd-studio、node.exe、空 `data/`；解压后 10,085 个文件 / 641,893,888 B（612.2 MB）；无任何 `.onnx`/模型权重、无用户数据、无 `.map`。解压后双击 `启动 MoeFlow 测试版.cmd`；同名 `.sha256` 随 Release 提供。
+  - `MoeFlow-R15-patch-r35-v0.4.5.zip`（**1,449,587 B / 约 1.38 MB**；SHA-256 `57f583044669a276fb86aa91380d95b30c008c7e32fea7fb9d89f55b305f9e42`）—— **v0.4.4 → v0.4.5（R35 + R40 累积修正）的 app 文件夹一键覆盖包**（去模型已验证；含模型如为官方 v0.4.4 包同样为覆盖文件）：解压覆盖到客户端根目录即可升级到 0.4.5，保留 `data/`；不适用于 v0.4.3 及更早版本。共 20 个覆盖文件（修改后的 `app/moeflow_client` 源码/相关 `.pyc`、最终 R35 + R40 前端静态资源、`BUILD-INFO.json`、`使用说明.txt`）加升级说明/overlay 清单；无 `runtime/`、`models/`、`data/`、模型权重；旧前端资源残留无害。同名 `.sha256` 随 Release 提供。
   - 模型不在包内：OCR / 框选 / 生成式重绘需按 [docs/models/README.md](docs/models/README.md) 下载并放到解压目录的 `models/`，或使用正式分发渠道的**含模型完整包**。本轮未重新导出含模型完整包；官方 v0.4.4 含模型完整包可应用上述 v0.4.5 覆盖补丁，或使用去模型完整包 + 自备模型。
   - GitHub 自动生成的 Source code (zip/tar.gz)：源码，**不含模型权重**。
-  - 本次仅更新客户端：**网页版前端、线上后端、线上数据均未修改或部署**；`v0.4.5` Release 不修改 v0.4.2 / v0.4.3 / v0.4.4 的历史 Release。
+  - R40（2026-12-31 晚）已将在线项目横竖排修复、字体识别预热与字体方案按字重替换同步到**线上网页前端、线上后端与客户端**；线上已有字体方案数据与其它线上数据未改；`v0.4.5` Release 不修改 v0.4.2 / v0.4.3 / v0.4.4 的历史 Release。
 - **历史 v0.4.4 Release 资产（保留不变，不覆盖）**：
   - `MoeFlow-R15-win-x64-nomodels.zip`（**231,418,241 B / 约 220.7 MB**；SHA-256 `4500e8e12a33d72a089b75b96a038db78a6b0c36b5c8de8b516aef2641fc66ed`）—— **v0.4.4 去模型完整客户端**：10,085 个文件 / 641,822,060 B（612.1 MB）；含完整 runtime、应用与 R34 前端（1.2.1）、psd-studio、node.exe、空 `data/`；无任何 `.onnx`/模型权重、无用户数据、无 `.map`。
   - `MoeFlow-R15-patch-r34-v0.4.4.zip`（**1,717,926 B / 约 1.64 MB**；SHA-256 `34cc813f2c8d6d2499b59889a0add95afd898f2dc16192cafee695009f6c7624`）—— **适用于 v0.4.3 客户端的覆盖更新补丁**：解压覆盖到客户端根目录即可升级到 0.4.4；共 33 个覆盖文件加升级说明/overlay 清单；不含 runtime/models/data/模型权重。
@@ -294,7 +299,7 @@ npm test
 - 主要面向 **Windows 10/11 x64**；其他平台未做完整验证（psd-studio CLI 可在 macOS/Linux 运行，但客户端桌面外壳/PSD 自动探测未在此仓库承诺）。
 - **模型与字体不随仓库分发（GitHub Release 去模型完整版也不含模型）**；未下载模型时，OCR/框选/生成式功能会如实显示不可用。字体识别默认使用系统/用户字体目录，**Gakusan 不是默认依赖**；仅在显式设置旧 Gakusan 兼容环境变量时才需要自备对应字体。
 - **已知问题（v0.4.5 尚未修复）**：无独显机器在自动/GPU 模式下，框选/OCR 仍可能选择 DirectML 导致 0 框或崩溃；本版尚未加入硬件能力门控与「强制 GPU」开关，临时规避请在设置中选用 CPU。
-- **v0.4.5 范围与限制**：本次只更新客户端在线项目；网页版前端、线上后端与线上数据均未修改或部署。团队深链 `?team=<id>` 指向不在当前/第一页（每页 20）的团队时会回落到当前页第一个团队；离开在线项目会取消前端等待与状态更新，但本地服务中已开始的 prepare 可能仍会收尾一次，且 prepare 仍持有本地镜像写锁完成整次刷新；持续编辑期间（每次写入刷新 8 秒 grace）下行全量会延后到停止编辑并静默后执行。自动化「已选」不裁剪 PSD 自动导出内容；生成式「LLM判断」为灰置占位；同步仍为「探测变化 → 全量快照」，不含后端增量协议。
+- **v0.4.5 范围与限制**：R35 原始范围只更新客户端在线项目；R40 已把在线项目横竖排修复、字体识别预热与字体方案按字重替换同步到客户端、线上网页前端与线上后端（线上已有字体方案数据与其它线上数据未改）。团队深链 `?team=<id>` 指向不在当前/第一页（每页 20）的团队时会回落到当前页第一个团队；离开在线项目会取消前端等待与状态更新，但本地服务中已开始的 prepare 可能仍会收尾一次，且 prepare 仍持有本地镜像写锁完成整次刷新；持续编辑期间（每次写入刷新 8 秒 grace）下行全量会延后到停止编辑并静默后执行。自动化「已选 / 本页 / 章节」已按范围裁剪 PSD 自动导出；生成式「LLM判断」为灰置占位；同步仍为「探测变化 → 全量快照」，不含后端增量协议。
 - **自动化产物失败项**：`online_outbox` 的失败/需处理项会在同步条上以琥珀色「自动化失败 N」单独提示，不再误报「同步异常」；本版不自动删除或丢弃这些条目，请在「自动化限速」面板中重试或丢弃。
 - **LaMa-Manga 生成式重涂为实验性功能**；DirectML GPU 需要 R32 兼容模型（正式分发渠道的含模型完整包随附；GitHub 去模型完整版不含，或由 `scripts/build_lama_dml.py` 生成），缺少时 `auto` 使用 CPU，失败也会回退 CPU；低置信度目标需要手动确认掩膜；生成式图层的缓存不随设备/线程变化自动失效。
 - **自动化视觉翻译需要多模态模型**：默认“自动翻译”使用视觉 LLM，请在「设置 → 模型」勾选支持图片的模型；若本地只有纯文本模型，请使用本地 OCR + 文字翻译，或安装可用的视觉模型。

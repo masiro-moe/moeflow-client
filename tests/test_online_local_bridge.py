@@ -26,6 +26,7 @@ import httpx
 import pytest
 
 from moeflow_client.db import Database
+from moeflow_client.errors import ApiError
 from moeflow_client.storage import StorageManager
 from moeflow_client.upload import online_bridge as ob
 from moeflow_client.upload.online_workspace import OnlineOutboxWorker, OnlineProvider
@@ -183,6 +184,109 @@ def test_http_endpoints_prepare_and_lookup(tmp_path: Path):
             assert set(["project", "files", "sources", "translations", "targets"]).issubset(r.json().keys())
             r = await c.post("/local/v1/online/projects/nope/automation/sync-local", json={})
             assert r.status_code == 404 and r.json()["code"] == "ONLINE_MIRROR_NOT_FOUND"
+    asyncio.run(go())
+
+
+def test_online_source_direction_only_updates_local_mirror(tmp_path: Path):
+    """2026-12-31：在线项目「切换为横排/竖排」写本机镜像，不标 dirty、不触达线上、不进 outbox。
+
+    线上后端没有 text_direction；旧前端直发 PUT /api/v1/sources/{id} 会被剥离成空更新 → 422。
+    """
+    db, storage, up, app, provider, worker, thr = _environment(tmp_path)
+    counts = ob.refresh_mirror(db, provider, storage, "onpid")
+    local_pid = counts["local_pid"]
+    req = SimpleNamespace(app=app)
+    before_reqs = len(up.requests)
+
+    res = ob.set_online_source_direction(
+        "onpid",
+        ob.OnlineSourceDirectionIn(online_source_id="onsrc1", text_direction="horizontal"),
+        req,
+    )
+    assert res["ok"] is True
+    assert res["online_project_id"] == "onpid" and res["online_source_id"] == "onsrc1"
+    assert res["local_source_id"].startswith("s_") and res["text_direction"] == "horizontal"
+    row = db.query_one(
+        "SELECT s.text_direction, s.dirty FROM source s JOIN online_source_map m ON m.local_slid = s.slid WHERE m.online_sid = 'onsrc1'"
+    )
+    assert row["text_direction"] == "horizontal" and int(row["dirty"] or 0) == 0
+    assert len(up.requests) == before_reqs, "在线方向只写本机镜像，不应触达线上"
+    assert db.query_one("SELECT COUNT(*) c FROM online_outbox")["c"] == 0
+    look = ob.online_lookup(req)
+    assert look["sourceDirections"] == {"onsrc1": "horizontal"}
+
+    # 传本地镜像 pid 也接受；auto / null 清回自动；同样不标 dirty
+    cleared = ob.set_online_source_direction(
+        local_pid,
+        ob.OnlineSourceDirectionIn(online_source_id="onsrc1", text_direction="auto"),
+        req,
+    )
+    assert cleared["text_direction"] is None
+    assert db.query_one("SELECT text_direction, dirty FROM source WHERE slid = ?", (res["local_source_id"],))["text_direction"] is None
+    assert ob.online_lookup(req)["sourceDirections"] == {}
+    assert db.query_one("SELECT COUNT(*) c FROM online_outbox")["c"] == 0
+
+    with pytest.raises(ApiError) as ei:
+        ob.set_online_source_direction(
+            "onpid",
+            ob.OnlineSourceDirectionIn(online_source_id="onsrc1", text_direction="diagonal"),
+            req,
+        )
+    assert ei.value.code == "TEXT_DIRECTION_INVALID"
+    with pytest.raises(ApiError) as ei2:
+        ob.set_online_source_direction(
+            "onpid",
+            ob.OnlineSourceDirectionIn(online_source_id="missing", text_direction="horizontal"),
+            req,
+        )
+    assert ei2.value.code == "ONLINE_MIRROR_SOURCE_NOT_FOUND"
+
+
+def test_http_source_direction_endpoint(tmp_path: Path):
+    """HTTP 路由：PUT /local/v1/online/projects/{pid}/source-direction + lookup.sourceDirections。"""
+    db, storage, up, app, provider, worker, thr = _environment(tmp_path)
+    import asyncio
+    from moeflow_client.app import create_app
+
+    app2 = create_app(
+        data_dir=tmp_path / "ws-direction",
+        auto_start_workers=False,
+        server_url="http://mock.local",
+        server_token="jwt-test",
+        upload_transport=httpx.MockTransport(up),
+    )
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app2), base_url="http://local") as c:
+            r = await c.post("/local/v1/online/projects/onpid/local-mirror/prepare", json={"with_images": False})
+            assert r.status_code == 200, r.text
+            r = await c.put(
+                "/local/v1/online/projects/onpid/source-direction",
+                json={"online_source_id": "onsrc1", "text_direction": "vertical"},
+            )
+            assert r.status_code == 200, r.text
+            body = r.json()
+            assert body["text_direction"] == "vertical" and body["local_source_id"].startswith("s_")
+            r = await c.get("/local/v1/workspace/online-lookup")
+            assert r.status_code == 200 and r.json()["sourceDirections"] == {"onsrc1": "vertical"}
+            r = await c.put(
+                "/local/v1/online/projects/onpid/source-direction",
+                json={"online_source_id": "onsrc1", "text_direction": "auto"},
+            )
+            assert r.status_code == 200 and r.json()["text_direction"] is None
+            r = await c.get("/local/v1/workspace/online-lookup")
+            assert r.json()["sourceDirections"] == {}
+            r = await c.put(
+                "/local/v1/online/projects/onpid/source-direction",
+                json={"online_source_id": "onsrc1", "text_direction": "diagonal"},
+            )
+            assert r.status_code == 422 and r.json()["code"] == "TEXT_DIRECTION_INVALID"
+            r = await c.put(
+                "/local/v1/online/projects/not-prepared/source-direction",
+                json={"online_source_id": "onsrc1", "text_direction": "horizontal"},
+            )
+            assert r.status_code == 404 and r.json()["code"] == "ONLINE_MIRROR_NOT_FOUND"
+
     asyncio.run(go())
 
 

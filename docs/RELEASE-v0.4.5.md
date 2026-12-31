@@ -1,11 +1,11 @@
-# MoeFlow Client v0.4.5（R35 修正版：客户端在线项目列表、进出与编辑体验优化 + 同步状态显示修正 + 自动化范围导出）
+# MoeFlow Client v0.4.5（R35 + R40 累积修正：客户端在线项目体验 + 在线横竖排/字体按字重替换）
 
 - **发布日期**：2026-12-31
 - **仓库**：<https://github.com/masiro-moe/moeflow-client>
-- **Tag**：`v0.4.5`
-- **版本**：`moeflow_client.__version__ = "0.4.5"`，`pyproject.toml` = `0.4.5`；前端构建 `index-BgO9jfsz.js`（客户端 `/ui` 版 index sha256 `4613446fe176713d75815071b86ac68612519efc0158e843e70d7c9173d4c345`）
-- **性质**：**仅客户端在线项目**的体验优化版；包含此前 0.4.4 / 0.4.3 / 0.4.2 全部累积修复
-- **范围**：**网页版前端、线上后端、线上数据均未修改或部署**。共享前端组件的新增能力均以客户端在线模式属性/回调门控，网页版行为不变。
+- **Tag**：`v0.4.5`（指向 R40 累积修正提交）
+- **版本**：`moeflow_client.__version__ = "0.4.5"`，`pyproject.toml` = `0.4.5`（**沿用 0.4.5，不新增 0.4.6**）；前端构建 `index-CqENYLiq.js`（客户端 `/ui` 版 index sha256 `76f08cb16c899bc3a9a00ba049da70aadb2899d65069609f6a895adc4a47dcbe`）
+- **性质**：r35 在线项目体验 + 2026-12-31 晚追加的 R40 累积修正（在线项目横竖排修复、字体识别预热、字体方案按原文+字重替换）；包含此前 0.4.4 / 0.4.3 / 0.4.2 全部累积修复
+- **范围**：R35 原始范围只更新客户端在线项目；R40 追加修复已同步到**线上网页前端、线上后端与客户端**（线上已有字体方案数据与其它线上数据未改）。共享前端组件的新增能力在 R35 中均以客户端在线模式属性/回调门控，网页版行为不变。
 - **许可**：客户端代码 MIT；psd-studio ISC；第三方依赖、前端构建产物、字体与模型适用各自许可（见 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md)）
 
 ## 概要
@@ -17,6 +17,35 @@
 3. **编辑卡手**：远端变化不再整块重挂载工作区、不再触发全量 prepare；`/api` 直写纳入 self-write grace，避免自己编辑触发全量拉取的反馈环。
 4. **误报同步异常**：自动化产物写回队列的失败不再把整体状态标成「同步异常」；状态条分开显示全量拉取与轻量探测次数，页面隐藏时暂停只读在线镜像的快速探测。
 5. **自动化范围导出**：自动化范围选「已选 / 本页 / 章节」时，PSD 自动导出只包含所选页，不再导出整本。
+
+## R40 累积修正（2026-12-31 晚，版本号仍 0.4.5）
+
+**同版本号追加的三项修复，已三端同步：**
+
+### A. 在线项目嵌字切换横排/竖排报错（B-188）
+
+- 根因：在线项目嵌字预览浮层的「切换为横排/竖排」仍调用 `api.source.editSource`（业务 axios 走 `/api` → `PUT /v1/sources/{online_id}`，body 只有 `text_direction`）；线上后端 `Source/EditImageSourceSchema` 没有该字段，marshmallow 剥离后为空 → 422「没有有效参数」。
+- 修复：本地后端新增 `PUT /local/v1/online/projects/{project_id}/source-direction`，只写本机在线镜像 `source.text_direction` / `updated_at`，保持 `dirty=0`、不写 outbox、不触达线上；`online-lookup` 增加 `sourceDirections`，进入/刷新/切文件时恢复方向。前端在线分支改走 `saveOnlineSourceDirection`，成功即更新预览；本地项目仍走原逻辑。
+- 范围：手动方向只存本机在线镜像（不跨设备、不上网页版）；经镜像的 PSD 导出生效。
+
+### B. 字体识别首次冷启动预热（B-189）
+
+- 进入嵌字/聚焦框时后台请求一次 `GET /local/v1/fonts/recognize/health` 预热本地字体库索引（模块级防重复、失败静默、不阻塞界面）。
+- fontTools 的 `created timestamp seems very low` 是字体时间戳提示，不是报错根因，也未关闭该警告。
+
+### C. 字体替换方案按原文+字重分别映射不同中文替换字体（B-190）
+
+- 黑体/明朝/圆体统一仍支持「多个原文 → 一个替换字体+字重」；现在**每个原文**可选「全部字重」或指定一档（L/R/M/B/H），保存为该字重记录的 fiid。
+- 用户实际映射已验证：**antique + 粗黑MB101 + BBB中黑（字重留空＝全部）→ 熱情儷中黑v1.0**；**仅新黑 H → 熱情儷粗黑v1.0**；新黑 L/R/M/B 不命中。
+- 熱情儷中黑v1.0 / 熱情儷粗黑v1.0 是分开命名的字面（不是同一家族多字重记录），不能聚合；通过同一中黑桶多原文 + 新黑 H 单独一桶解决，不需要同家族聚合。
+- 原文多选调整保留已选字重；前端原文侧校验按整家族字重；后端 `_check_weight` 原文侧改为 `_family_weight_set`，替换侧仍按目标记录自身 weights。
+
+### D. 三端同步（R40）
+
+- **线上网页前端**：`/www/wwwroot/moeflow-v2/frontend` 已部署 `index-CqENYLiq.js`（index sha256 `1d066a49a8164a1584a4ab675b05d1a9500030f5f28bdd8985c1979bd2b6fbd8`），保留 `workspace-notice.css/js?v=20261230-r31` 与 `moeflow-runtime-config.json`；公网加载无控制台/失败请求。
+- **线上后端**：镜像 `scanlation/moetran:r40-20261231`（build id `r40-20261231`，旧 `r34-20261230` 保留）；`backend` healthy、`celery-default/output` 运行、`/ping` 200；仅更新 `font_strategy.py` 原文侧家族字重校验。
+- **客户端**：当前测试实例 54694 与工作区源码/静态构建更新；完整包与覆盖补丁包含 R40 修复，版本仍 `0.4.5`。
+- 线上已有字体方案数据未自动改；如需配置，在方案中建两桶：`antique`、`粗黑MB101`、`BBB中黑`（字重留空）→ 中黑；`新黑` 只选 H → 粗黑。
 
 ## 本轮改动
 
@@ -81,33 +110,33 @@
 
 ## 发布资产
 
-GitHub Release 提供两份客户端资产（均在 `msr-artifacts` 同时生成 `.sha256`）；**历史 v0.4.2 / v0.4.3 / v0.4.4 Release 保留原资产，不覆盖。** 本次同步状态修正版沿用版本号 **0.4.5**，替换了同日 v0.4.5 Release 的四个资产与 tag 指向；下载时请以本节列出的新 SHA-256 为准。
+GitHub Release 提供两份客户端资产（均在 `msr-artifacts` 同时生成 `.sha256`）；**历史 v0.4.2 / v0.4.3 / v0.4.4 Release 保留原资产，不覆盖。** 本次 **R40 累积修正版沿用版本号 0.4.5**，替换了 v0.4.5 Release 的四个资产与 tag 指向（tag 指向 R40 提交）；下载时请以本节列出的新 SHA-256 为准。
 
 ### 1）无模型完整客户端
 
 - 文件：`MoeFlow-R15-win-x64-nomodels.zip`
-- 大小：**231,437,192 B**
-- SHA-256：`5645fedd68756df2686716ffef329d20f90c0f144c824b81c211def7706cc53f`
-- 解压后：**10,085 文件 / 641,878,301 B（612.1 MB）**
-- 内容：完整便携 Python 3.11 runtime、site-packages、应用 **0.4.5**、最终 R35（修正版）前端（客户端 `/ui` 版 `index-BgO9jfsz.js`，index sha256 `4613446fe176713d75815071b86ac68612519efc0158e843e70d7c9173d4c345`）、psd-studio、`node.exe`、空 `data/`；无任何 `.onnx`/模型权重、无用户数据、无 `.map`。
+- 大小：**231,443,040 B**
+- SHA-256：`ea5c45a8e5e78be25c2f3a7a1f353da942382cdd1a807611b426654b24753c50`
+- 解压后：**10,085 文件 / 641,893,888 B（612.2 MB）**
+- 内容：完整便携 Python 3.11 runtime、site-packages、应用 **0.4.5**、最终 R35 + R40 前端（客户端 `/ui` 版 `index-CqENYLiq.js`，index sha256 `76f08cb16c899bc3a9a00ba049da70aadb2899d65069609f6a895adc4a47dcbe`）、psd-studio、`node.exe`、空 `data/`；无任何 `.onnx`/模型权重、无用户数据、无 `.map`。
 - 使用：解压后双击 `启动 MoeFlow 测试版.cmd`；模型按 [`docs/models/README.md`](models/README.md) 另行放置或使用正式渠道含模型包。
 
 ### 2）v0.4.4 → v0.4.5 app 文件夹一键覆盖包
 
 - 文件：`MoeFlow-R15-patch-r35-v0.4.5.zip`
-- 大小：**1,442,742 B**
-- SHA-256：`57d0c3581450fc0ec74c074f9791235d3ec2cbc2e93c5beacd3677291f062bb0`
+- 大小：**1,449,587 B**
+- SHA-256：`57f583044669a276fb86aa91380d95b30c008c7e32fea7fb9d89f55b305f9e42`
 - 适用：**v0.4.4 完整客户端**（去模型包已验证；含模型如为官方 v0.4.4 包同样为覆盖文件）。**不适用于 v0.4.3 及更早版本**，请使用完整包或先升到 v0.4.4。
-- 内容：**20 个覆盖文件**（修改后的 `app/moeflow_client` 源码/相关 `.pyc`、最终前端静态资源、`BUILD-INFO.json`、`使用说明.txt`）+ `升级说明-R35-v0.4.5.txt` + `overlay-r35-v0.4.5-manifest.json`；**不含** `runtime/`、`models/`、`data/`、模型权重、`.map`。
+- 内容：**20 个覆盖文件**（修改后的 `app/moeflow_client` 源码/相关 `.pyc`、最终 R35 + R40 前端静态资源、`BUILD-INFO.json`、`使用说明.txt`）+ `升级说明-R35-v0.4.5.txt` + `overlay-r35-v0.4.5-manifest.json`；**不含** `runtime/`、`models/`、`data/`、模型权重、`.map`。
 - 使用：关闭客户端 → 解压到客户端根目录（与 `runtime/`、`app/`、`data/` 同级）并覆盖 → 重启；`/local/v1/health` 版本应为 `0.4.5`。原有 `data/` 保留；只新增 add-only 表 `online_manual_write`（首次手工直写自动创建）。
 - 说明：旧前端资源（`index-RbfCCJv6.js`、`onlineApi-B3MljCzU.js`、`webExport-svkVzdEI.js`、`zip-fs-wasm-BJJ4_CwV.js`）留在原处无害，新 index 不再引用；overlay 清单的 `removed_files` 记录这些旧资源。
 
 ## 验证
 
-- **前端**：全量 Jest **197 suites / 3276 tests passed**；`tsc --noEmit` 为与上一版相同的 129 个既有错误，改动文件 0 新增；新增 `onlineList.test.ts` 与扩展 `onlineApi.test.ts`、`SyncStatusBar.test.ts`、自动化导出相关测试。
+- **前端**：全量 Jest **198 suites / 3284 tests passed**（R35 + R40 累积）；`tsc --noEmit` 既有错误基线不变，R40 改动文件新增 0；R35 新增 `onlineList.test.ts` 并扩展 `onlineApi.test.ts`、`SyncStatusBar.test.ts`、自动化导出相关测试；R40 新增 `strategyDraft` 家族字重/记录映射/校验与 `teamFontSchemeSourceOptions` 源码契约测试。
 - **客户端后端**：sync/proxy 相关集合 **162 passed**；`test_psd_export.py` + `test_exports.py` **108 passed**（含新增的已选范围导出 2 个用例）；`test_automation_whiten.py` **17 passed**；其中 `test_online_self_write.py` / `test_online_mirror_singleflight.py` 共 **20 passed**。
-- **完整包**：逐文件 SHA-256 对照 manifest 通过（`FULL_ZIP_MANIFEST_OK`；10,085 文件、总字节 641,878,301、无 `.onnx`、`data/` 为空、无凭据/配置/演示数据）；便携包启动 `/local/v1/health` 返回 `version=0.4.5`，`/ui/` 引用 `index-BgO9jfsz.js`，index sha256 `4613446f…c345`。
-- **覆盖包**：应用到干净 v0.4.4 完整包后 20 个 payload 文件逐一校验通过（`OVERLAY_TEST_OK`）；应用后的包可启动，`/local/v1/health` = `0.4.5`。
+- **完整包**：逐文件 SHA-256 对照 manifest 通过（`FULL_ZIP_MANIFEST_OK`；10,085 文件、总字节 641,893,888、无 `.onnx`、`data/` 为空、无凭据/配置/演示数据）；便携包启动 `/local/v1/health` 返回 `version=0.4.5`，`/ui/` 引用 `index-CqENYLiq.js`，index sha256 `76f08cb1…dcbe`。
+- **覆盖包**：应用到干净 v0.4.4 完整包后 20 个 payload 文件逐一校验通过（`OVERLAY_TEST_OK`）；应用后的包可启动，`/local/v1/health` = `0.4.5`，`/ui/` 引用 `index-CqENYLiq.js`。
 - **隔离客户端实测**（复制自用户数据，不触碰 `.demo` 原数据，无后台 worker）：
   - 真实数据：进行中 1 项 / 已完结 3 项切换正确；项目搜索命中 1 项；进入测试项目后返回，团队/项目集/搜索词/状态标签恢复；无控制台/网络错误。
   - 进入已有本地镜像的项目：工作区壳约 125ms 可见，项目详情仅 1 次 GET，**0 次 `/local/v1/online/projects/<pid>/local-mirror/prepare`**；此前每次进入都会触发全量 prepare。
@@ -122,11 +151,15 @@ GitHub Release 提供两份客户端资产（均在 `msr-artifacts` 同时生成
   - 返回 `scope=CHAPTER, chapter_id=sel_5c48b1f2b5bec9fd, file_name="测试项目1 - 已选 2 页 - PSD.zip"`；
   - 真实 PSD ZIP 仅含 `PSD/1c338342….psd` 与 `PSD/宣传图手机.psd`（共 2 页），`manifest.json` 的 pages 只包含所选两张原图，`chapter.name="已选 2 页"`；
   - 同组重导复用同一 oid，不同选择/整本导出互不覆盖（backend tests 覆盖）。
-- **网页版**：本次未构建部署网页版、未改线上后端/`/www/wwwroot/moeflow-v2/frontend`；仅桌面客户端静态前端与成品包更新。
+- **R40 字体方案与三端同步验证**：
+  - 隔离副本 E2E：`antique M`、`粗黑MB101 R/B/H`、`BBB中黑 R` 均命中 `熱情儷中黑v1.0`；`新黑 H` 命中 `熱情儷粗黑v1.0`；新黑 L/R/M/B 不命中；界面保存后刷新重开仍保留 H；多选新增原文保留已选字重。
+  - 后端 `tests/api/test_team_font_api.py` **62 passed**（含用户实际映射与同家族字重分别映射两个独立替换字体测试）；线上后端镜像 `r40-20261231` 健康、`/ping` 200，旧 r34 保留。
+  - 线上网页前端已部署 `index-CqENYLiq.js`、公告与运行时配置保留；公网无头浏览器加载无控制台/失败请求；线上字体方案数据未改。
+- **网页版**：R40 已更新线上网页前端（`index-CqENYLiq.js`）与线上后端（`r40-20261231`）；R35 的客户端在线项目改动保持在客户端属性/回调门控下，网页版行为不变。
 
 ## 已知限制与后续
 
-- 本次范围仅客户端在线项目；网页版前端、线上后端、线上数据未改。
+- 当前累积版（R35 + R40）包含客户端、线上网页前端与线上后端的 R40 修复；线上已有字体方案数据与其它线上数据未改。R40 的字体方案需要按「antique + 粗黑MB101 + BBB中黑 → 中黑；仅新黑 H → 粗黑」配置两个桶；未把这些映射硬编码为全局默认。
 - 团队深链 `?team=<id>` 指向不在恢复/第一页（每页 20）的团队时会回落到当前页第一个团队。
 - 离开工作区会取消前端等待与状态更新；客户端本地服务中已开始的 prepare 可能仍在后台收尾一次。prepare 仍持有镜像写锁完成整次刷新；本版通过「已有镜像不再自动 prepare + 前后端单飞 + 离开取消等待」降低影响。
 - 持续编辑期间，每次 `/api` 写入都会刷新 8 秒 grace，下行全量会延后到停止编辑并静默后执行；这避免编辑时被全量打断，但其他端的修改在持续编辑期间也会延后。
@@ -152,4 +185,8 @@ GitHub Release 提供两份客户端资产（均在 `msr-artifacts` 同时生成
   - `tests/test_online_self_write.py`、`tests/test_online_mirror_singleflight.py`、`tests/test_pull_sync.py`、`tests/test_psd_export.py`
 - 客户端静态前端：`src/moeflow_client/static/web/`（30 个构建文件 + `moeflow-build.json`，无 `.map`）
 
-> 更早版本：见 [0.4.4 发布说明](RELEASE-v0.4.4.md)、[0.4.3 发布说明](RELEASE-v0.4.3.md)、[0.4.2 发布说明](RELEASE-v0.4.2.md)、[0.4.1 发布说明](RELEASE-v0.4.1.md)。
+- R40 涉及文件（前后端与测试）：
+  - 前端（私有 monorepo）：`src/components/team-font/TeamFontSchemeEditor.tsx`、`strategyDraft.ts`、`RecognizeFontPanel.tsx`、`src/components/project-file/markers/typeset/index.tsx`、`src/components/client-online/onlineApi.ts`、相关测试。
+  - 客户端后端：`src/moeflow_client/upload/online_bridge.py`（source-direction + online-lookup.sourceDirections）；`tests/test_online_local_bridge.py`。
+  - 服务端后端（私有 monorepo `backend-v1`）：`app/services/font_strategy.py`（原文侧家族字重校验）；线上镜像 `r40-20261231`。
+- 更早版本：见 [0.4.4 发布说明](RELEASE-v0.4.4.md)、[0.4.3 发布说明](RELEASE-v0.4.3.md)、[0.4.2 发布说明](RELEASE-v0.4.2.md)、[0.4.1 发布说明](RELEASE-v0.4.1.md)。

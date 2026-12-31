@@ -1099,6 +1099,102 @@ def reset_online_dirty_for_tests(db: Database, local_pid: str) -> None:  # pragm
         conn.execute("UPDATE source SET dirty = 0 WHERE fid IN (SELECT fid FROM file WHERE pid = ?)", (local_pid,))
 
 
+class OnlineSourceDirectionIn(BaseModel):
+    """在线项目手动横竖排（本机镜像字段，不回写线上）。"""
+
+    online_source_id: str = Field(min_length=1, max_length=64)
+    text_direction: str | None = Field(default=None, max_length=32)
+
+
+def _normalize_online_source_direction(raw: Any) -> str | None:
+    """与 v1compat._normalize_text_direction 同口径：horizontal / vertical / 自动（None）。"""
+    if raw is None:
+        return None
+    text = str(raw).strip().lower()
+    if text in ("", "auto", "null", "none", "default", "keep"):
+        return None
+    if text in ("horizontal", "vertical"):
+        return text
+    raise ApiError(
+        422,
+        "TEXT_DIRECTION_INVALID",
+        "text_direction 只能是 horizontal / vertical / null（自动）",
+        field="text_direction",
+    )
+
+
+@router.put("/projects/{project_id}/source-direction", summary="在线项目手动横竖排（仅写本机在线镜像，不标 dirty、不回写线上）")
+def set_online_source_direction(
+    project_id: str,
+    payload: OnlineSourceDirectionIn,
+    request: Request,
+) -> dict[str, Any]:
+    """在线项目的「切换为横排/竖排」：持久化到本机镜像 ``source.text_direction``。
+
+    为什么单独一个端点、而不是直接 PUT /local/v1/sources/{slid}：
+    - 线上后端（r34 等）没有 ``text_direction`` 字段；在线工作区业务 API 走 /api，直发会被
+      线上 marshmallow 剥离成空更新并返回「没有有效参数」（用户 2026-12-31 报错）。
+    - 本机镜像允许该字段；但它仅用于客户端预览 / 本地 PSD 导出，且**不应**进入自动化 outbox
+      （不属于要回写线上的内容）。因此这里只改镜像 ``text_direction`` / ``updated_at``，
+      保持 ``dirty=0``，也不触达线上。
+
+    ``project_id`` 接受线上项目 id（24 hex）或本地镜像 p_<ULID>；只操作已存在的镜像，
+    不自动抓取线上数据。返回的值以本机落库为准。
+    """
+    db: Database = request.app.state.db
+    ensure_tables(db)
+    key = str(project_id or "").strip()
+    mapping = db.query_one(
+        "SELECT online_pid, local_pid FROM online_project_map WHERE online_pid = ?",
+        (key,),
+    )
+    if mapping is None:
+        mapping = db.query_one(
+            "SELECT online_pid, local_pid FROM online_project_map WHERE local_pid = ?",
+            (key,),
+        )
+    if mapping is None:
+        raise ApiError(
+            404,
+            "ONLINE_MIRROR_NOT_FOUND",
+            f"在线项目的本地镜像尚未准备：{key}",
+            project_id=key,
+        )
+    online_pid = str(mapping["online_pid"])
+    local_pid = str(mapping["local_pid"])
+    online_sid = str(payload.online_source_id or "").strip()
+    row = db.query_one(
+        "SELECT m.local_slid FROM online_source_map m "
+        "JOIN source s ON s.slid = m.local_slid "
+        "JOIN file f ON f.fid = s.fid "
+        "WHERE m.online_sid = ? AND f.pid = ?",
+        (online_sid, local_pid),
+    )
+    if row is None:
+        raise ApiError(
+            404,
+            "ONLINE_MIRROR_SOURCE_NOT_FOUND",
+            "本地在线镜像尚未包含该原文，请等待镜像刷新完成后重试，或重新进入项目。",
+            online_source_id=online_sid,
+            online_project_id=online_pid,
+        )
+    direction = _normalize_online_source_direction(payload.text_direction)
+    local_slid = str(row["local_slid"])
+    with db.transaction() as conn:
+        # 只写镜像；故意不动 dirty，避免进入 automation sync-local / 覆盖线上正文。
+        conn.execute(
+            "UPDATE source SET text_direction = ?, updated_at = ? WHERE slid = ?",
+            (direction, now_ms(), local_slid),
+        )
+    return {
+        "ok": True,
+        "online_project_id": online_pid,
+        "online_source_id": online_sid,
+        "local_source_id": local_slid,
+        "text_direction": direction,
+    }
+
+
 @lookup_router.get("/online-lookup", summary="在线 id → 本地镜像 id 映射（项目/文件/原文/译文/目标语言）")
 def online_lookup(request: Request) -> dict[str, Any]:
     db: Database = request.app.state.db
@@ -1129,4 +1225,25 @@ def online_lookup(request: Request) -> dict[str, Any]:
             converted.setdefault(str(r["owner_pid"]), {}).setdefault("translations", {})[str(r["online_tid"])] = str(r["local_tlid"])
     except Exception:  # noqa: BLE001 - 极旧库无 conv 表
         converted = {}
-    return {"project": proj, "files": files, "sources": sources, "translations": translations, "targets": targets, "targetsReverse": local_targets, "converted": converted}
+    # 2026-12-31：在线项目手动横竖排（B-152 同批反馈）只存在本机镜像；把非空方向一并回给在线工作区，
+    # 供嵌字预览 / 列表标签在刷新/重进项目后恢复。没有该字段的旧后端/旧库也安全（空对象）。
+    source_directions: dict[str, str] = {}
+    try:
+        for r in db.query_all(
+            "SELECT m.online_sid, s.text_direction FROM online_source_map m "
+            "JOIN source s ON s.slid = m.local_slid "
+            "WHERE s.text_direction IN ('horizontal', 'vertical')"
+        ):
+            source_directions[str(r["online_sid"])] = str(r["text_direction"])
+    except Exception:  # noqa: BLE001 - 极旧库没有 text_direction / 映射异常时不影响其它 lookup
+        source_directions = {}
+    return {
+        "project": proj,
+        "files": files,
+        "sources": sources,
+        "translations": translations,
+        "targets": targets,
+        "targetsReverse": local_targets,
+        "converted": converted,
+        "sourceDirections": source_directions,
+    }
