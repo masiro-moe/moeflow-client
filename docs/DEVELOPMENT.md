@@ -56,7 +56,7 @@ npm test
 
 ## 4. 重建前端静态产物
 
-`src/moeflow_client/static/web/` 已包含 0.4.4 的 R34 构建（含字体字重家族聚合、PSD 逐框结构与叠加层三态、自动化涂白/已选、在线项目 PSD 本地镜像导出与错误解析；不含 `.map`）。修改前端需要：
+`src/moeflow_client/static/web/` 已包含 0.4.5 的 R35 构建（含客户端在线项目列表分页/搜索/状态标签/上下文恢复、在线工作区原地刷新与懒镜像准备，以及此前 0.4.4 的字体字重、PSD 逐框结构、自动化涂白/已选、在线项目 PSD 本地镜像导出等累积改动；不含 `.map`）。修改前端需要：
 
 1. 在私有 monorepo `masiro-moe/moeflow` 的 `frontend-v2` 中构建 production 产物（Vite `build` 目录）；
 2. 在本仓库运行：

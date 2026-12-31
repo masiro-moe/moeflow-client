@@ -7,7 +7,7 @@
 
 已有能力：
 - 上行：本地人工修改 → `manual_sync_outbox`（task-291）去抖 + 立即推线上；本地自动化 → `online_outbox` 限速（task-292/293）；
-  在线工作区人工编辑直接 POST/PUT `/api`。
+  在线工作区人工编辑直接 POST/PUT `/api`（成功写入由 proxy 记入 `online_manual_write`，供下行回声抑制，task-104）。
 - 本模块：**下行 pull daemon**。对 `project.mode='mirrored'` 且 `project.sid` 非空（上传绑定线上项目）的本地项目，
   定期（2026-12-28 降载起：默认先每 30s 轻量探测（活跃工作区 8s，`POST /sync/active` 心跳加速），探测到变化才拉全量；
   全量兜底 TTL 非活跃 5min / 活跃 1min；见下方「2026-12-28 降载」章节）从线上拉取
@@ -104,15 +104,15 @@
 对任意绑定项目按需全量拉取。prepare（`refresh_mirror`）同时补齐 typeset-fonts，因此镜像的字体选择不依赖
 后台 pull。
 
-**自身写入回声抑制（self-write echo grace，默认 8000ms）**：本地人工修改即时上行（manual_sync）或在线镜像
-自动化 outbox（online_outbox）成功后，线上 project.edit_time 也会变；下一次探测看起来像「远端变化」，但其实
-本地数据已经是最新。此时若 `manual_sync_outbox` / `online_outbox` 里该项目最近 8s 内有已发送/待发送/在途记录，
-则**暂缓**这次全量（`self_write_deferred=True`，不推进 probe_fingerprint），等上行静默 ≥ grace 后下一次探测
-再全量（并验证/吸收期间其他端的修改）。持续编辑时回声全量还被 `min_full_interval_ms` 合并，最多每 60s 一次
-（大项目/兜底 TTL 见上）；代价是「自己持续编辑期间」别人同时做的修改最多延迟约 1 个探测周期 + 最小全量间隔。
-设
-`MOEFLOW_PULL_SELF_WRITE_GRACE_MS=0` 可关闭。在线工作区直接经 `/api` 的手工写入不经过 outbox → 不抑制（本地镜像
-确实需要这次全量才能拿到最新数据；仍受最小全量间隔约束，避免每次在线编辑都触发整份全量）。
+**自身写入回声抑制（self-write echo grace，默认 8000ms）**：本地人工修改即时上行（manual_sync）、在线镜像
+自动化 outbox（online_outbox）或在线工作区直接经 `/api` 的手工写入（`online_manual_write`，task-104）成功后，
+线上 project.edit_time 也会变；下一次探测看起来像「远端变化」，但其实本地数据已经是最新。此时若
+`manual_sync_outbox` / `online_outbox` / `online_manual_write` 里该项目最近 8s 内有已发送/待发送/在途记录或
+直写记录，则**暂缓**这次全量（`self_write_deferred=True`，不推进 probe_fingerprint），等上行静默 ≥ grace 后
+下一次探测再全量（并验证/吸收期间其他端的修改）。持续编辑时回声全量还被 `min_full_interval_ms` 合并，最多每
+60s 一次（大项目/兜底 TTL 见上）；代价是「自己持续编辑期间」别人同时做的修改最多延迟约 1 个探测周期 + 最小
+全量间隔。设 `MOEFLOW_PULL_SELF_WRITE_GRACE_MS=0` 可关闭。经 `/api` 的直写只有**成功**（2xx/3xx，写方法）才记录；
+grace 内不拉全量（本地镜像已是刚写入的数据），grace 过后且满足最小全量间隔才全量吸收期间其他端的修改。
 
 错误退避：401/403 与网络错误仍 2s→…→30s；400/404/410（如项目已完结/已删除）为 60s→…→300s；
 429/5xx 为 60s→…→300s；**apply 失败**（本地写库异常，例如历史 UNIQUE 冲突）为 60s→…→600s，且同一远端
@@ -779,7 +779,9 @@ class PullSyncManager:
 
         数据源（只读，表可能不存在 → 忽略）：
         - `manual_sync_outbox`（本地镜像项目人工修改即时上行）：state in done/pending/inflight 的 sent_at / updated_at；
-        - `online_outbox`（在线镜像自动化产物 outbox，project_id=线上项目 id）：同上。
+        - `online_outbox`（在线镜像自动化产物 outbox，project_id=线上项目 id）：同上；
+        - `online_manual_write`（在线工作区经 `/api` 直接手工写线上成功后由 proxy 记录，
+          online_pid=线上项目 id；sid 即该 id）：last_write_at。
         用途：探测发现 project.edit_time 变化时，若上次上行就在几秒内，很可能是自己的回声 → 暂缓全量（见 self_write_grace_ms）。
         """
         latest = 0
@@ -801,6 +803,16 @@ class PullSyncManager:
             try:
                 r = self.db.query_one(
                     "SELECT MAX(COALESCE(sent_at, updated_at)) AS t FROM online_outbox WHERE project_id = ? AND state IN ('done','pending','inflight')",
+                    (sid,),
+                )
+                if r is not None and r["t"] is not None:
+                    latest = max(latest, int(r["t"]))
+            except Exception:  # noqa: BLE001
+                pass
+        if sid and "online_manual_write" in tables:
+            try:
+                r = self.db.query_one(
+                    "SELECT MAX(last_write_at) AS t FROM online_manual_write WHERE online_pid = ?",
                     (sid,),
                 )
                 if r is not None and r["t"] is not None:

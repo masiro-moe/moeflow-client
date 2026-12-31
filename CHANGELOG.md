@@ -1,6 +1,30 @@
 # Changelog
 
-本项目的显著变更记录。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)；发布说明与逐项许可见 `docs/RELEASE-v0.4.4.md`（历史版本 `docs/RELEASE-v0.4.3.md`、`docs/RELEASE-v0.4.2.md`、`docs/RELEASE-v0.4.1.md`）与 `THIRD_PARTY_NOTICES.md`。
+本项目的显著变更记录。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)；发布说明与逐项许可见 `docs/RELEASE-v0.4.5.md`（历史版本 `docs/RELEASE-v0.4.4.md`、`docs/RELEASE-v0.4.3.md`、`docs/RELEASE-v0.4.2.md`、`docs/RELEASE-v0.4.1.md`）与 `THIRD_PARTY_NOTICES.md`。
+
+## [0.4.5] — 2026-12-31
+
+**R35 仅客户端在线项目体验优化**：客户端在线项目列表接入服务端分页/搜索/真实总数/状态标签并恢复上下文；进入在线项目复用已有镜像、不重复请求、不再整块重挂载与全量 prepare；`/api` 手工写纳入 self-write 抑制；prepare 同项目单飞。**网页版前端、线上后端与线上数据均未修改或部署。** 客户端版本 0.4.5；含此前 0.4.4 全部累积修复。
+
+### 新增/改进
+- **在线项目列表完整浏览**：团队 / 项目集 / 项目三层改用服务端分页（20 / 20 / 12），读取 `x-pagination-count` 展示真实总数；每层搜索（约 300ms 防抖）；项目层新增「进行中 / 已完结」标签页（服务端 `status` 过滤，默认进行中），已完结不再占用进行中分页名额；快速切换/输入取消或忽略过期请求。
+- **返回上下文恢复/SWR**：从在线项目返回列表恢复团队、项目集、页码、搜索词与状态标签；sessionStorage 缓存页先立即显示再后台刷新。
+- **进入在线项目更快**：已有本地只读镜像直接复用，不再每次进入都全量 prepare；仅无镜像项目后台准备一次。镜像准备前端单飞并可离开时取消等待；项目详情只请求一次，重复的壳层 saga 请求被移除。
+- **编辑原地静默刷新**：远端变化改为更新项目元数据、当前页文件/章节/进度与图片页 sources（refreshToken），不再用 key 重建工作区、不再触发全量 prepare；图片页只重拉 sources；自动化条新增镜像重试入口。
+- **自身写入回声抑制**：新增 add-only 表 `online_manual_write`；proxy 在成功写 `/api` 后记录（路径解析 online_pid，映射表缺失安全降级）；`pull_sync._last_self_write_at` 纳入该时间，8 秒 grace 内暂缓全量。
+- **prepare 单飞**：`online_bridge.refresh_mirror` 同一 `online_pid` 并发调用只执行一次，等待者共享结果/异常，完成后不缓存；不同项目仍经写锁串行。
+
+### 修复
+- 修复在线工作区每次进入都会触发全量镜像刷新（大项目可达分钟级）与重复项目详情请求的问题。
+- 修复在线远端同步变化/workflow 导致工作区整块重挂载、编辑中丢失焦点与重复 prepare 的反馈环。
+- 修复客户端在线写 `/api` 不进入 self-write grace、被误当作远端变化拉全量的问题。
+
+### 已知限制
+- 仅客户端在线项目改动；网页版前端与线上后端未改。
+- 团队 `?team=` 深链指向非当前/第一页团队时回落为当前页第一个团队。
+- 离开工作区取消前端等待，但服务端已开始的 prepare 可能继续收尾一次；prepare 仍持镜像写锁完成整次刷新。
+- 持续编辑时下行全量延后到静默 8 秒后执行。
+- 无独显 GPU 回退、自动化 LLM 判断、已选页 PSD 裁剪、在线后端增量协议仍为后续项。
 
 ## [0.4.4] — 2026-12-31
 
@@ -106,3 +130,4 @@
 [0.4.2]: https://github.com/masiro-moe/moeflow-client/releases/tag/v0.4.2
 [0.4.3]: https://github.com/masiro-moe/moeflow-client/releases/tag/v0.4.3
 [0.4.4]: https://github.com/masiro-moe/moeflow-client/releases/tag/v0.4.4
+[0.4.5]: https://github.com/masiro-moe/moeflow-client/releases/tag/v0.4.5

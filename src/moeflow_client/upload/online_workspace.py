@@ -31,6 +31,7 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import re
 import threading
 import time
 from pathlib import Path
@@ -49,8 +50,9 @@ from .throttle import (
 )
 
 __all__ = [
-    "CREATE_TABLE_SQL", "ONLINE_FILES_PAGE_SIZE", "OnlineHttpError", "OnlineOutboxWorker",
-    "OnlineProvider", "fetch_all_online_pages", "invalidate_pending_for_manual", "router",
+    "CREATE_TABLE_SQL", "MANUAL_WRITE_TABLE_SQL", "ONLINE_FILES_PAGE_SIZE", "OnlineHttpError",
+    "OnlineOutboxWorker", "OnlineProvider", "ensure_manual_write_table", "fetch_all_online_pages",
+    "invalidate_pending_for_manual", "record_online_manual_write", "router",
 ]
 
 logger = logging.getLogger("moeflow_client.online_workspace")
@@ -82,6 +84,24 @@ CREATE INDEX IF NOT EXISTS idx_online_outbox_due ON online_outbox(state, next_re
 """
 
 PUSH_KINDS = ("translation", "proofread", "source", "typeset", "selection", "source_create", "source_delete")
+
+#: add-only 新表：每个线上项目最近一次经 /api 手工直写成功的时间（ms）。
+#: pull_sync._last_self_write_at 把它纳入 self-write grace：在线工作区直写 /api 后，
+#: 自己造成的 project.edit_time 变化不再被当远端变化立刻拉全量。不 bump user_version。
+MANUAL_WRITE_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS online_manual_write (
+    online_pid      TEXT PRIMARY KEY,
+    last_write_at   INTEGER NOT NULL DEFAULT 0,
+    method          TEXT NOT NULL DEFAULT '',
+    path            TEXT NOT NULL DEFAULT ''
+);
+"""
+
+_MANUAL_WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_PROJECT_PATH_RE = re.compile(r"^/v1/projects/([^/]+)(?:/|$)")
+_FILE_PATH_RE = re.compile(r"^/v1/files/([^/]+)(?:/|$)")
+_SOURCE_PATH_RE = re.compile(r"^/v1/sources/([^/]+)(?:/|$)")
+_TRANSLATION_PATH_RE = re.compile(r"^/v1/translations/([^/]+)(?:/|$)")
 
 
 def _utc_iso(ts_ms: int) -> str:
@@ -441,6 +461,150 @@ def invalidate_pending_for_manual(db: Any, method: str, path: str, body: Any = N
         return 0
     except Exception:  # noqa: BLE001 - 手工保存绝不受影响
         return 0
+
+
+# ---------------------------------------------------------------------------
+# /api 直写线上的「自身写入」记录（self-write echo 抑制；task-104）
+# ---------------------------------------------------------------------------
+def ensure_manual_write_table(db: Any) -> bool:
+    """幂等确保 add-only 表 online_manual_write 存在（不 bump user_version）；失败返回 False。"""
+    try:
+        with db.transaction() as conn:
+            conn.execute(MANUAL_WRITE_TABLE_SQL)
+        return True
+    except Exception:  # noqa: BLE001
+        logger.debug("ensure online_manual_write failed", exc_info=True)
+        return False
+
+
+def _safe_one(db: Any, sql: str, params: tuple[Any, ...] = ()) -> Any:
+    """缺表/缺列/旧库异常时返回 None（self-write 记录绝不影响主流程）。"""
+    try:
+        return db.query_one(sql, params)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _online_pid_for_local(db: Any, local_pid: str | None) -> str | None:
+    """本地项目 id → 线上项目 id：online_project_map 优先，project.sid 兜底。"""
+    if not local_pid:
+        return None
+    row = _safe_one(db, "SELECT online_pid FROM online_project_map WHERE local_pid = ?", (str(local_pid),))
+    if row is not None and row["online_pid"]:
+        return str(row["online_pid"])
+    row = _safe_one(db, "SELECT sid FROM project WHERE pid = ? AND sid IS NOT NULL AND sid != ''", (str(local_pid),))
+    if row is not None and row["sid"]:
+        return str(row["sid"])
+    return None
+
+
+def _local_pid_for_local_file(db: Any, local_fid: str | None) -> str | None:
+    if not local_fid:
+        return None
+    row = _safe_one(db, "SELECT pid FROM file WHERE fid = ?", (str(local_fid),))
+    return str(row["pid"]) if row is not None and row["pid"] else None
+
+
+def _online_pid_for_file(db: Any, online_fid: str) -> str | None:
+    row = _safe_one(db, "SELECT online_pid FROM online_file_map WHERE online_fid = ?", (online_fid,))
+    if row is not None and row["online_pid"]:
+        return str(row["online_pid"])
+    # 兜底：本地 file.sid = 线上 file id（上传项目/旧式镜像）→ project.sid / online_project_map
+    row = _safe_one(db, "SELECT pid FROM file WHERE sid = ?", (online_fid,))
+    return _online_pid_for_local(db, str(row["pid"])) if row is not None else None
+
+
+def _online_pid_for_source(db: Any, online_sid: str) -> str | None:
+    # 镜像主路径：online_source_map(online_sid → local_slid, online_fid) → online_file_map.online_pid
+    row = _safe_one(db, "SELECT local_slid, online_fid FROM online_source_map WHERE online_sid = ?", (online_sid,))
+    if row is not None:
+        if row["online_fid"]:
+            pid = _online_pid_for_file(db, str(row["online_fid"]))
+            if pid:
+                return pid
+        srow = _safe_one(db, "SELECT fid FROM source WHERE slid = ?", (str(row["local_slid"] or ""),))
+        pid = _online_pid_for_local(db, _local_pid_for_local_file(db, srow["fid"] if srow is not None else None))
+        if pid:
+            return pid
+    # 兜底：本地 source.sid = 线上 source id（上传项目/旧式镜像）
+    srow = _safe_one(db, "SELECT fid FROM source WHERE sid = ?", (online_sid,))
+    return _online_pid_for_local(db, _local_pid_for_local_file(db, srow["fid"] if srow is not None else None))
+
+
+def _online_pid_for_translation(db: Any, online_tid: str) -> str | None:
+    # 镜像主路径：online_translation_map(online_tid → local_tlid) → translation.slid → source → file → 本地项目
+    row = _safe_one(db, "SELECT local_tlid FROM online_translation_map WHERE online_tid = ?", (online_tid,))
+    if row is not None:
+        trow = _safe_one(db, "SELECT slid FROM translation WHERE tlid = ?", (str(row["local_tlid"] or ""),))
+        if trow is not None:
+            srow = _safe_one(db, "SELECT fid FROM source WHERE slid = ?", (str(trow["slid"] or ""),))
+            pid = _online_pid_for_local(db, _local_pid_for_local_file(db, srow["fid"] if srow is not None else None))
+            if pid:
+                return pid
+    # 兜底：本地 translation.sid = 线上 translation id（上传项目/旧式镜像）
+    trow = _safe_one(db, "SELECT slid FROM translation WHERE sid = ?", (online_tid,))
+    if trow is not None:
+        srow = _safe_one(db, "SELECT fid FROM source WHERE slid = ?", (str(trow["slid"] or ""),))
+        return _online_pid_for_local(db, _local_pid_for_local_file(db, srow["fid"] if srow is not None else None))
+    return None
+
+
+def _resolve_online_project_for_manual_write(db: Any, path: str) -> str | None:
+    """从已去掉 /api 与 api_prefix 的路径解析线上项目 id（解析不到 → None）。"""
+    clean = str(path or "").split("?", 1)[0].rstrip("/") or "/"
+    m = _PROJECT_PATH_RE.match(clean)
+    if m:
+        return m.group(1)
+    m = _FILE_PATH_RE.match(clean)
+    if m:
+        return _online_pid_for_file(db, m.group(1))
+    m = _SOURCE_PATH_RE.match(clean)
+    if m:
+        return _online_pid_for_source(db, m.group(1))
+    m = _TRANSLATION_PATH_RE.match(clean)
+    if m:
+        return _online_pid_for_translation(db, m.group(1))
+    return None
+
+
+def record_online_manual_write(db: Any, method: str, path: str) -> str | None:
+    """记录一次成功的 /api 手工写线上（供 pull_sync 的 self-write grace 抑制自身回声）。
+
+    仅 POST/PUT/PATCH/DELETE 生效；path 为已去掉 /api 与 api_prefix 的 rest_path
+    （如 `/v1/sources/<sid>`、`/v1/translations/<tid>`、`/v1/files/<fid>/sources`、
+    `/v1/projects/<pid>/typeset-fonts`）。线上项目 id 由路径解析：
+    `/v1/projects/<pid>...` 直接取 pid；`/v1/files/<fid>...`、`/v1/sources/<sid>...`、
+    `/v1/translations/<tid>...` 经 online_*_map 镜像映射（并兼容本地 file/source/translation
+    的 `.sid` 兜底）。写入 `online_manual_write(online_pid PK, last_write_at ms, method, path)`，
+    同一项目只保留最新一条。成功返回解析到的 online_pid；非写方法/解析不到/任何异常返回 None
+    （绝不抛出——手工保存响应不受影响）。
+    """
+    try:
+        m = str(method or "").upper()
+        if m not in _MANUAL_WRITE_METHODS:
+            return None
+        clean = str(path or "").split("?", 1)[0].rstrip("/") or "/"
+        if not clean.startswith("/v1/"):
+            return None
+        # 先确保 add-only 表存在（旧库首次手工写入时自动补表；幂等）
+        with db.transaction() as conn:
+            conn.execute(MANUAL_WRITE_TABLE_SQL)
+        online_pid = _resolve_online_project_for_manual_write(db, clean)
+        if not online_pid:
+            return None
+        ts = int(time.time() * 1000)
+        with db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO online_manual_write(online_pid, last_write_at, method, path) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(online_pid) DO UPDATE SET "
+                "last_write_at = MAX(online_manual_write.last_write_at, excluded.last_write_at), "
+                "method = excluded.method, path = excluded.path",
+                (online_pid, ts, m, clean[:500]),
+            )
+        return online_pid
+    except Exception:  # noqa: BLE001 - 手工保存绝不受影响
+        logger.debug("record_online_manual_write failed (%s %s)", method, path, exc_info=True)
+        return None
 
 
 class OnlineOutboxWorker:

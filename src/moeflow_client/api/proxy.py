@@ -231,9 +231,14 @@ async def forward_request(request: Request, *, local_path: str) -> Response:
         response.raw_headers.append((b"set-cookie", cookie.encode("latin-1")))
     # 2026-12-27 23:24：用户手工编辑（/api 直写线上）成功后 → 作废同一行的自动化待推 outbox 旧值，
     # 确保「用户自己改过的直接按照修改后的存」不被后到的自动化慢队列覆盖。失败/非写方法不处理；异常不影响响应。
+    # task-104：同一次成功直写同时记录 online_manual_write（self-write 时间），供 pull_sync 的
+    # self-write grace 识别「这是我自己刚写的」→ 不把自己的 edit_time 变化当远端变化立刻拉全量。
     try:
         if request.method.upper() in ("POST", "PUT", "PATCH", "DELETE") and upstream.status_code < 400 and raw_path.startswith("/api/"):
-            from ..upload.online_workspace import invalidate_pending_for_manual  # noqa: PLC0415
+            from ..upload.online_workspace import (  # noqa: PLC0415
+                invalidate_pending_for_manual,
+                record_online_manual_write,
+            )
 
             db = getattr(app.state, "db", None)
             if db is not None:
@@ -241,6 +246,11 @@ async def forward_request(request: Request, *, local_path: str) -> Response:
                 prefix = str(getattr(server, "api_prefix", "") or "")
                 if prefix and rest_path.startswith(prefix):
                     rest_path = rest_path[len(prefix):]
+                # 自身写入记录：独立 try/except，记录失败绝不影响手工保存响应，也不阻断下面的 outbox 作废。
+                try:
+                    record_online_manual_write(db, request.method, rest_path)
+                except Exception:  # noqa: BLE001
+                    logger.debug("record_online_manual_write failed", exc_info=True)
                 try:
                     parsed_body = json.loads(body.decode("utf-8")) if body else None
                 except Exception:  # noqa: BLE001

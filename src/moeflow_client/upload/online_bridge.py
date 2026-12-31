@@ -68,6 +68,28 @@ def mirror_write_lock() -> threading.RLock:
     return _MIRROR_WRITE_LOCK
 
 
+# 同一 online_pid 的 prepare 单飞（single-flight）：一个 refresh_mirror 在途时，同进程其它线程
+# 对同一项目的调用不再重复请求线上/重复写库，而是等待这一次执行的结果（或同一个异常）。
+# 注意：_MIRROR_FLIGHT_LOCK 只保护「注册/查表/清理」的短临界区，绝不包住网络/DB 调用；
+# 实际镜像写入仍由 _MIRROR_WRITE_LOCK 串行化。等待者不持有任何镜像锁（不会与 leader 互等）。
+_MIRROR_FLIGHT_LOCK = threading.Lock()
+
+
+class _MirrorFlight:
+    """一次在途的 refresh_mirror：leader 完成后把 result/error 交给同 pid 的等待者。"""
+
+    __slots__ = ("error", "event", "owner", "result")
+
+    def __init__(self, owner: int):
+        self.event = threading.Event()
+        self.owner = owner
+        self.result: dict[str, Any] | None = None
+        self.error: BaseException | None = None
+
+
+_MIRROR_INFLIGHT: dict[str, _MirrorFlight] = {}
+
+
 #: `GET /local/v1/workspace/online-lookup`（挂到 workspace router 同前缀；online/ 前缀之外）
 lookup_router = APIRouter(prefix="/workspace", tags=["online"])
 router = APIRouter(prefix="/online", tags=["online"])
@@ -605,7 +627,51 @@ def _refresh_mirror_unlocked(db: Database, provider: OnlineProvider, storage: An
 
 
 def refresh_mirror(db: Database, provider: OnlineProvider, storage: Any, online_pid: str, *, with_images: bool = True) -> dict[str, Any]:
-    """在线 → 本地只读镜像（幂等、增量）；与 pull_sync 写入串行化。"""
+    """在线 → 本地只读镜像（幂等、增量）；与 pull_sync 写入串行化。
+
+    **同一 online_pid 单飞（single-flight）**：某个 prepare 在途时，其它线程对同一项目的
+    refresh_mirror 不再重复请求线上/重复写库，而是等待同一次执行并拿到**同一个结果**
+    （失败时收到**同一个异常**）；leader 在 finally 清理注册表并唤醒等待者，之后的新调用
+    仍会正常重新 prepare（不缓存结果）。不同 online_pid 的镜像写入仍经
+    ``_MIRROR_WRITE_LOCK`` 串行化，语义不变。同一线程重入（RLock 可重入）时直接执行，
+    不等待自己，避免死锁。
+
+    调用约定：除同一线程已在 refresh_mirror 内重入外，不要在持有 ``mirror_write_lock()``
+    时调用本函数（否则可能与另一线程的 leader 互等；现有调用方均不这样用）。
+    """
+    key = str(online_pid)
+    tid = threading.get_ident()
+    leader = False
+    flight: _MirrorFlight | None = None
+    with _MIRROR_FLIGHT_LOCK:
+        current = _MIRROR_INFLIGHT.get(key)
+        if current is None:
+            flight = _MirrorFlight(tid)
+            _MIRROR_INFLIGHT[key] = flight
+            leader = True
+        elif current.owner != tid:
+            flight = current  # 同 pid 已有 prepare 在途 → 等它的结果/异常（不持有写锁等待）
+    if leader:
+        assert flight is not None
+        try:
+            with _MIRROR_WRITE_LOCK:
+                result = _refresh_mirror_unlocked(db, provider, storage, online_pid, with_images=with_images)
+            flight.result = result
+            return result
+        except BaseException as exc:  # 原样转交给等待者后再抛出
+            flight.error = exc
+            raise
+        finally:
+            with _MIRROR_FLIGHT_LOCK:
+                if _MIRROR_INFLIGHT.get(key) is flight:
+                    _MIRROR_INFLIGHT.pop(key, None)
+            flight.event.set()
+    if flight is not None:
+        flight.event.wait()
+        if flight.error is not None:
+            raise flight.error
+        return flight.result  # type: ignore[return-value]
+    # 同一线程重入：本线程就是 leader / 已持有可重入写锁 → 直接执行，不等待自己
     with _MIRROR_WRITE_LOCK:
         return _refresh_mirror_unlocked(db, provider, storage, online_pid, with_images=with_images)
 
