@@ -1817,7 +1817,12 @@ def pull_sync_status(request: Request, project_id: str | None = Query(default=No
             state = "disabled"
         elif down["state"] == "syncing" or pending_up > 0:
             state = "syncing"
-        elif down["state"] == "error" or (up_status or {}).get("state") == "needs_attention" or int((online_outbox_info or {}).get("needs_attention") or 0) > 0 or int((online_outbox_info or {}).get("failed") or 0) > 0:
+        # 2026-12-31：online_outbox 是自动化产物的写回队列，其 failed/needs_attention 只是自动化产物失败，
+        # 不代表线上项目同步异常（下行 pull 可能已经 synced）。此前把它们并入 error，导致仅 5 条自动化失败
+        # 就显示红色「同步异常」，容易被误认为反复拉取/同步失败。仍通过 online_outbox 字段暴露计数，
+        # 待推/进行中的数量也照旧计入 pending_up；真正的下行/手工同步失败仍由 down.state/last_error 或
+        # manual.needs_attention 判为 error。
+        elif down["state"] == "error" or (up_status or {}).get("state") == "needs_attention":
             state = "error"
         elif down.get("last_success_at") or (up_status or {}).get("last_success_at"):
             state = "synced"

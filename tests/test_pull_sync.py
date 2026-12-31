@@ -438,3 +438,67 @@ def test_api_exposes_finished_state_for_bindings_and_sync_status(tmp_path: Path)
 
     asyncio.run(go())
     app.state.db.close()
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-31：自动化产物队列（online_outbox）失败 ≠ 线上同步异常
+# ---------------------------------------------------------------------------
+def test_status_automation_outbox_failures_do_not_mark_sync_error(tmp_path: Path):
+    """复现用户截图：下行 pull 已 synced（v15/全量15次）、仅 5 条自动化产物写回失败时，
+    顶层状态必须是 synced（不是 error）；失败/已推数量仍原样暴露给 UI 作独立告警。
+    自动队列仍有待推/进行中（queued/inflight）时仍应为 syncing。真正的 down/manual 错误另行覆盖。"""
+    from moeflow_client.app import create_app
+    from moeflow_client.upload.pull_sync import TABLE_DDL
+    import time as _time
+    import httpx
+
+    app = create_app(data_dir=tmp_path / "ws_outbox_warn", auto_start_workers=False)
+    pid = "p_01OUTBOXWARN000000000000000"
+    now = int(_time.time() * 1000)
+    with app.state.db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO project(pid, sid, name, intro, source_language, target_languages_json, mode, created_at, updated_at, dirty) "
+            "VALUES (?, 'srv_outbox', '自动化告警测试项目', '', 'ja', '[\"zh-CN\"]', 'mirrored', 1, 1, 0)",
+            (pid,),
+        )
+        conn.executescript(TABLE_DDL)
+        conn.execute(
+            "INSERT INTO pull_sync_state(pid, version, pull_count, full_pull_count, probe_count, applied_total, finished, online_status, last_success_at, last_error) "
+            "VALUES (?, 15, 1912, 15, 1912, 24, 0, 0, ?, NULL)",
+            (pid, now),
+        )
+
+    class _StubOutbox:
+        def __init__(self, counts: dict):
+            self.counts = counts
+            self.state = "failed" if (counts.get("failed") or counts.get("needs_attention")) else (
+                "pending" if counts.get("queued") else "idle"
+            )
+
+        def status(self, project_id: str):
+            assert project_id == "srv_outbox"
+            return {"state": self.state, "running": True, "counts": dict(self.counts)}
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as c:
+            # 1) 仅自动化失败：同步状态必须是 synced，并保留失败/已推计数
+            app.state.online_outbox = _StubOutbox({"queued": 0, "inflight": 0, "failed": 5, "needs_attention": 0, "done": 100, "discarded": 0})
+            r = await c.get("/local/v1/sync/status", params={"project_id": pid})
+            assert r.status_code == 200, r.text
+            body = r.json()
+            assert body["state"] == "synced", body
+            assert body["down"]["state"] == "synced" and body["down"]["version"] == 15
+            assert body["down"]["full_pull_count"] == 15 and body["down"]["probe_count"] == 1912
+            assert body["online_outbox"]["failed"] == 5 and body["online_outbox"]["done"] == 100
+            assert body["pending_up"] == 0
+
+            # 2) 自动化待推/进行中仍计入 pending_up → syncing
+            app.state.online_outbox = _StubOutbox({"queued": 2, "inflight": 1, "failed": 5, "needs_attention": 1, "done": 100, "discarded": 0})
+            r2 = await c.get("/local/v1/sync/status", params={"project_id": pid})
+            body2 = r2.json()
+            assert body2["state"] == "syncing", body2
+            assert body2["pending_up"] == 3
+            assert body2["online_outbox"]["failed"] == 5 and body2["online_outbox"]["needs_attention"] == 1
+
+    asyncio.run(go())
+    app.state.db.close()

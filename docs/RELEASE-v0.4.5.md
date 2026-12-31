@@ -1,20 +1,21 @@
-# MoeFlow Client v0.4.5（R35：客户端在线项目列表、进出与编辑体验优化）
+# MoeFlow Client v0.4.5（R35 修正版：客户端在线项目列表、进出与编辑体验优化 + 同步状态显示修正）
 
 - **发布日期**：2026-12-31
 - **仓库**：<https://github.com/masiro-moe/moeflow-client>
 - **Tag**：`v0.4.5`
-- **版本**：`moeflow_client.__version__ = "0.4.5"`，`pyproject.toml` = `0.4.5`；前端构建 `index-5MEfQd2I.js`（客户端 `/ui` 版 index sha256 `f22f6aaa8fa0fe6dd9b1b007fe51bd1f095a2942f4bf16263c440999ca00ab26`）
+- **版本**：`moeflow_client.__version__ = "0.4.5"`，`pyproject.toml` = `0.4.5`；前端构建 `index-wvNGPpxv.js`（客户端 `/ui` 版 index sha256 `d883e163634dc03d1d814d4ccbbdd38cea38f6801269943faf179a98b1f386ac`）
 - **性质**：**仅客户端在线项目**的体验优化版；包含此前 0.4.4 / 0.4.3 / 0.4.2 全部累积修复
 - **范围**：**网页版前端、线上后端、线上数据均未修改或部署**。共享前端组件的新增能力均以客户端在线模式属性/回调门控，网页版行为不变。
 - **许可**：客户端代码 MIT；psd-studio ISC；第三方依赖、前端构建产物、字体与模型适用各自许可（见 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md)）
 
 ## 概要
 
-0.4.5（R35）针对客户端在线项目的三个痛点：
+0.4.5（R35）针对客户端在线项目的三个痛点，并在修正版中修复反馈的「同步异常/反复拉取」显示问题：
 
 1. **看不到完整清单**：在线列表改为服务端分页 + 搜索 + 真实总数 + 进行中/已完结标签，团队 / 项目集 / 项目三层均可翻页查看全部条目；
 2. **进出项目慢**：已有本地只读镜像时直接复用、不再每次进入全量 prepare；移除重复项目详情请求；准备请求单飞且可取消等待；
 3. **编辑卡手**：远端变化不再整块重挂载工作区、不再触发全量 prepare；`/api` 直写纳入 self-write grace，避免自己编辑触发全量拉取的反馈环。
+4. **误报同步异常**：自动化产物写回队列的失败不再把整体状态标成「同步异常」；状态条分开显示全量拉取与轻量探测次数，页面隐藏时暂停只读在线镜像的快速探测。
 
 ## 本轮改动
 
@@ -47,24 +48,41 @@
 - **pull_sync 抑制**：`_last_self_write_at(pid, sid)` 纳入 `online_manual_write`；已有 8 秒 grace（`MOEFLOW_PULL_SELF_WRITE_GRACE_MS`）现在覆盖在线工作区直接 `/api` 手工写；grace 与最小全量间隔逻辑不变。
 - **prepare 单飞**：`online_bridge.refresh_mirror` 使用进程内 registry + Event；leader 仍持 `_MIRROR_WRITE_LOCK` 执行，等待者不持镜像锁；失败异常原样传给等待者，finally 清理注册表，不缓存成功结果。
 
+### 4. 同步状态显示修正（0.4.5 修正版）
+
+用户反馈进入客户端在线项目后出现「同步异常/同步失败、反复拉取」。用 `C:\MSRMF` 的已有账号与数据副本检查并复现：
+
+- 截图状态实际为：下行 `pull` 健康（`down.state=synced`、`version=15`、`full_pull_count=15`、`applied_total=24`），但 `online_outbox` 有 **5 条自动化产物写回失败**（`failed=5`，`done=100`）。
+- `/local/v1/sync/status` 的聚合状态把 `online_outbox.failed/needs_attention` 也判为 `error`，于是顶部显示红色「同步异常」。这些失败项只是自动化产物写回失败，不影响线上项目同步（下行/manual 均正常）。
+- 状态条 tooltip 将 `pull_count`（含轻量探测）写成「共 1912 次拉取」；实际 `full_pull_count=15`，其余 1897 次是轻量探测，因此看起来像“反复全量拉取”。
+- 同时在线工作区持续发送 `active:true` 心跳，只读镜像每 8 秒做一次轻量探测；页面在后台/最小化时也继续探测，进一步增加计数与请求。
+
+修正：
+
+- `pull_sync` 聚合状态不再因 `online_outbox.failed/needs_attention` 判为 `error`；下行/manual 的真实错误仍为 `error`，待推/进行中的自动化项仍计入 `pending_up` 并显示 `syncing`。失败/已推计数仍原样保留在 `online_outbox`。
+- `SyncStatusBar` 在同步状态正常时显示绿色「已同步」，自动化失败单独显示琥珀色「自动化失败 N」；tooltip 说明不影响线上同步、可在「自动化限速」中重试或丢弃。
+- tooltip 改为「全量拉取 F 次 · 轻量探测 P 次」，兼容旧后端字段缺失时回退旧文案。
+- 页面隐藏/最小化时心跳发送 `active:false`（回到前台立即 `active:true`），暂停只读在线镜像的快速探测；本地上传项目的后台下行仍按慢速间隔工作。
+- 未自动删除或丢弃任何自动化失败项（用户数据），失败项在「自动化限速」面板中仍可重试或丢弃。
+
 ## 发布资产
 
-GitHub Release 提供两份客户端资产（均在 `msr-artifacts` 同时生成 `.sha256`）；**历史 v0.4.2 / v0.4.3 / v0.4.4 Release 保留原资产，不覆盖。**
+GitHub Release 提供两份客户端资产（均在 `msr-artifacts` 同时生成 `.sha256`）；**历史 v0.4.2 / v0.4.3 / v0.4.4 Release 保留原资产，不覆盖。** 本次同步状态修正版沿用版本号 **0.4.5**，替换了同日 v0.4.5 Release 的四个资产与 tag 指向；下载时请以本节列出的新 SHA-256 为准。
 
 ### 1）无模型完整客户端
 
 - 文件：`MoeFlow-R15-win-x64-nomodels.zip`
-- 大小：**231,433,903 B**
-- SHA-256：`92379e75ff29052003861d230d4d33cdbdb84b3e741261073553d5991382bcd8`
-- 解压后：**10,085 文件 / 641,869,226 B（612.1 MB）**
-- 内容：完整便携 Python 3.11 runtime、site-packages、应用 **0.4.5**、最终 R35 前端（客户端 `/ui` 版 `index-5MEfQd2I.js`，index sha256 `f22f6aaa8fa0fe6dd9b1b007fe51bd1f095a2942f4bf16263c440999ca00ab26`）、psd-studio、`node.exe`、空 `data/`；无任何 `.onnx`/模型权重、无用户数据、无 `.map`。
+- 大小：**231,434,597 B**
+- SHA-256：`cebc7a05fbe029fc11f4e47b28f82c9a45bae717eca60145e917f2c78974a429`
+- 解压后：**10,085 文件 / 641,870,948 B（612.1 MB）**
+- 内容：完整便携 Python 3.11 runtime、site-packages、应用 **0.4.5**、最终 R35（修正版）前端（客户端 `/ui` 版 `index-wvNGPpxv.js`，index sha256 `d883e163634dc03d1d814d4ccbbdd38cea38f6801269943faf179a98b1f386ac`）、psd-studio、`node.exe`、空 `data/`；无任何 `.onnx`/模型权重、无用户数据、无 `.map`。
 - 使用：解压后双击 `启动 MoeFlow 测试版.cmd`；模型按 [`docs/models/README.md`](models/README.md) 另行放置或使用正式渠道含模型包。
 
 ### 2）v0.4.4 → v0.4.5 app 文件夹一键覆盖包
 
 - 文件：`MoeFlow-R15-patch-r35-v0.4.5.zip`
-- 大小：**1,407,497 B**
-- SHA-256：`4c550e069fa3cb74f72aed7a731c1f9407f7ed7c61d8176079276bddc09421bd`
+- 大小：**1,408,654 B**
+- SHA-256：`7c28abed4f6e71309db81a368d3cd3278070c542e3549b6bee8b1bba248fd73e`
 - 适用：**v0.4.4 完整客户端**（去模型包已验证；含模型如为官方 v0.4.4 包同样为覆盖文件）。**不适用于 v0.4.3 及更早版本**，请使用完整包或先升到 v0.4.4。
 - 内容：**18 个覆盖文件**（修改后的 `app/moeflow_client` 源码/相关 `.pyc`、最终前端静态资源、`BUILD-INFO.json`、`使用说明.txt`）+ `升级说明-R35-v0.4.5.txt` + `overlay-r35-v0.4.5-manifest.json`；**不含** `runtime/`、`models/`、`data/`、模型权重、`.map`。
 - 使用：关闭客户端 → 解压到客户端根目录（与 `runtime/`、`app/`、`data/` 同级）并覆盖 → 重启；`/local/v1/health` 版本应为 `0.4.5`。原有 `data/` 保留；只新增 add-only 表 `online_manual_write`（首次手工直写自动创建）。
@@ -72,15 +90,19 @@ GitHub Release 提供两份客户端资产（均在 `msr-artifacts` 同时生成
 
 ## 验证
 
-- **前端**：全量 Jest **197 suites / 3272 tests passed**；`tsc --noEmit` 为与上一版相同的 129 个既有错误，改动文件 0 新增；新增 `onlineList.test.ts` 与扩展 `onlineApi.test.ts`。
-- **客户端后端**：`pytest` 相关集合 **143 passed**，其中新增 `test_online_self_write.py` / `test_online_mirror_singleflight.py` 共 **20 passed**，`test_pull_sync_probe.py` **18 passed**；覆盖路径解析、缺失表安全、proxy 成功/失败/GET、grace/min-interval、并发单飞/异常传播/清理/重入。
-- **完整包**：逐文件 SHA-256 对照 manifest 通过（`FULL_ZIP_MANIFEST_OK`；10,085 文件、总字节 641,869,226、无 `.onnx`、`data/` 为空、无凭据/配置/演示数据）；便携包启动 `/local/v1/health` 返回 `version=0.4.5`，`/ui/` 引用 `index-5MEfQd2I.js`，index sha256 `f22f6aaa…ab26`。
+- **前端**：全量 Jest **197 suites / 3273 tests passed**；`tsc --noEmit` 为与上一版相同的 129 个既有错误，改动文件 0 新增；新增 `onlineList.test.ts` 与扩展 `onlineApi.test.ts`、`SyncStatusBar.test.ts`。
+- **客户端后端**：`pytest` 相关集合 **162 passed**，其中新增 `test_online_self_write.py` / `test_online_mirror_singleflight.py` 共 **20 passed**，`test_pull_sync.py` 新增「自动化 outbox 失败不标同步错误」用例；覆盖路径解析、缺失表安全、proxy 成功/失败/GET、grace/min-interval、并发单飞/异常传播/清理/重入。
+- **完整包**：逐文件 SHA-256 对照 manifest 通过（`FULL_ZIP_MANIFEST_OK`；10,085 文件、总字节 641,870,948、无 `.onnx`、`data/` 为空、无凭据/配置/演示数据）；便携包启动 `/local/v1/health` 返回 `version=0.4.5`，`/ui/` 引用 `index-wvNGPpxv.js`，index sha256 `d883e163…86ac`。
 - **覆盖包**：应用到干净 v0.4.4 完整包后 18 个 payload 文件逐一校验通过（`OVERLAY_TEST_OK`）；应用后的包可启动，`/local/v1/health` = `0.4.5`。
 - **隔离客户端实测**（复制自用户数据，不触碰 `.demo` 原数据，无后台 worker）：
   - 真实数据：进行中 1 项 / 已完结 3 项切换正确；项目搜索命中 1 项；进入测试项目后返回，团队/项目集/搜索词/状态标签恢复；无控制台/网络错误。
   - 进入已有本地镜像的项目：工作区壳约 125ms 可见，项目详情仅 1 次 GET，**0 次 `/local/v1/online/projects/<pid>/local-mirror/prepare`**；此前每次进入都会触发全量 prepare。
   - 模拟大数据（25 团队 / 25 项目集 / 30 项目，CDP 拦截列表接口）：团队 20+5、项目集 20+5、项目 12+12+6 翻页；真实总数 25/25/30；搜索「模拟项目 30」回到第 1 页并命中 1 项；已完结 5 项；请求参数带 `page/limit/word/project_set/status`，无控制台错误。
   - 真实截图：`online-list` 列表页、返回列表页；模拟分页截图见交付报告。
+- **同步状态修复实测**（用 `C:\MSRMF` 账号/数据副本 + 注入 5 条自动化失败项复现截图状态）：
+  - 修复前：`/sync/status` 顶层 `state=error`（down 为 `synced`，version 15，`full_pull_count=15`，`probe_count=1912`，outbox failed 5 / done 100）；UI 显示「同步异常」。
+  - 修复后：顶层 `state=synced`；UI 显示绿色「已同步」+ 琥珀色「自动化失败 5」，tooltip 为「全量拉取 15 次 · 轻量探测 1912 次」，不再出现「同步异常」；准备/等待待推状态仍为 `syncing`。
+  - 用 `C:\MSRMF` 实际客户端目录更新到 v0.4.5（保留 data/models）并以已有账号启动：登录成功，进入「测试项目1」后状态 `synced`；首次 pull 将 version 从 2 升到 3、`full_pull_count` 25→26；无控制台/网络错误；测试日志位于 `C:\MSRMF\MoeFlow\data\logs\`。
 - **网页版**：本次未构建部署网页版、未改线上后端/`/www/wwwroot/moeflow-v2/frontend`；仅桌面客户端静态前端与成品包更新。
 
 ## 已知限制与后续
@@ -89,6 +111,7 @@ GitHub Release 提供两份客户端资产（均在 `msr-artifacts` 同时生成
 - 团队深链 `?team=<id>` 指向不在恢复/第一页（每页 20）的团队时会回落到当前页第一个团队。
 - 离开工作区会取消前端等待与状态更新；客户端本地服务中已开始的 prepare 可能仍在后台收尾一次。prepare 仍持有镜像写锁完成整次刷新；本版通过「已有镜像不再自动 prepare + 前后端单飞 + 离开取消等待」降低影响。
 - 持续编辑期间，每次 `/api` 写入都会刷新 8 秒 grace，下行全量会延后到停止编辑并静默后执行；这避免编辑时被全量打断，但其他端的修改在持续编辑期间也会延后。
+- 自动化产物队列的失败项仍会保留并显示「自动化失败 N」；本版不自动删除/丢弃这些条目，需要用户在「自动化限速」中重试或丢弃。
 - 未包含（后续）：无独显机器自动/GPU 模式的硬件回退、自动化生成式 LLM 判断、已选页的 PSD 内容裁剪、在线后端增量同步协议、把 prepare 的网络阶段完全移出镜像写锁。
 
 ## 主要文件
@@ -98,6 +121,7 @@ GitHub Release 提供两份客户端资产（均在 `msr-artifacts` 同时生成
   - `src/components/client-online/onlineList.ts`（新增）
   - `src/components/client-online/onlineApi.ts`
   - `src/components/client-online/ClientOnlineWorkspace.tsx`
+  - `src/components/client-server/SyncStatusBar.tsx`
   - `src/pages/ProjectFiles.tsx`、`src/components/project/FileList.tsx`、`src/pages/ImageTranslator.tsx`、`src/components/project/AutomationBar.tsx`（可选属性门控，仅客户端在线模式启用）
   - 测试：`onlineApi.test.ts`、`onlineList.test.ts`、`SyncStatusBar.test.ts`、`SyncBarGate.test.ts`
 - 客户端后端：
@@ -105,7 +129,7 @@ GitHub Release 提供两份客户端资产（均在 `msr-artifacts` 同时生成
   - `src/moeflow_client/api/proxy.py`
   - `src/moeflow_client/upload/pull_sync.py`
   - `src/moeflow_client/upload/online_bridge.py`
-  - `tests/test_online_self_write.py`、`tests/test_online_mirror_singleflight.py`
+  - `tests/test_online_self_write.py`、`tests/test_online_mirror_singleflight.py`、`tests/test_pull_sync.py`
 - 客户端静态前端：`src/moeflow_client/static/web/`（30 个构建文件 + `moeflow-build.json`，无 `.map`）
 
 > 更早版本：见 [0.4.4 发布说明](RELEASE-v0.4.4.md)、[0.4.3 发布说明](RELEASE-v0.4.3.md)、[0.4.2 发布说明](RELEASE-v0.4.2.md)、[0.4.1 发布说明](RELEASE-v0.4.1.md)。
