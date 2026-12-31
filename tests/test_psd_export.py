@@ -1717,3 +1717,75 @@ def test_psd_chapter_and_full_have_distinct_keys(api: Api, fake_psd, app):
     for t in (0, 1, 2):
         r = post_outputs(api, fx["pid"], {"type": t, "scope": "CHAPTER", "chapter_id": c1})
         assert r.status_code == 422 and r.json()["code"] == "OUTPUT_SCOPE_UNSUPPORTED"
+
+
+# ===========================================================================
+# 2026-12-31：自动化范围「本页 / 章节 / 已选」→ PSD 导出按所选 file_ids 裁剪
+# ===========================================================================
+def test_psd_export_selected_file_ids_filters_pages(api: Api, fake_psd, app):
+    """file_ids + selection_name → 只生成所选页；使用独立选择键（sel_<hash>）不覆盖整本/章节导出。
+    同一组 file_ids 重导复用 oid；不同选择/整本导出互不覆盖；页面顺序保持项目顺序。"""
+    fx = make_project(api, targets=["zh-CN"])
+    add_translations(api, fx, "zh-CN", ["欢迎你", "第二框", "「走吧」"])
+    f1, f2 = fx["fids"]
+
+    full = post_outputs(api, fx["pid"], {"type": 3})
+    assert full.status_code == 200, full.text
+    full_out = full.json()[0]
+
+    r = post_outputs(api, fx["pid"], {"type": 3, "file_ids": [f2], "selection_name": "已选 1 页"})
+    assert r.status_code == 200, r.text
+    out = r.json()[0]
+    assert out["id"] != full_out["id"]
+    assert out["scope"] == "CHAPTER" and str(out["chapter_id"]).startswith("sel_")
+    assert out["chapter_name"] == "已选 1 页"
+    assert out["file_name"] == f"{PROJECT_NAME} - 已选 1 页 - PSD.zip"
+    entries = zip_entries(download(api, out["link"]).content)
+    assert set(entries) == {"PSD/P02.psd", "manifest.json", "说明.txt"}
+    manifest = json.loads(entries["manifest.json"])
+    assert manifest["chapter"]["name"] == "已选 1 页"
+    assert [p["source"] for p in manifest["pages"]] == ["P02.png"]
+
+    # 同一组选择重导 → 复用 oid（覆盖语义）
+    r_same = post_outputs(api, fx["pid"], {"type": 3, "file_ids": [f2], "selection_name": "已选 1 页"})
+    assert r_same.status_code == 200 and r_same.json()[0]["id"] == out["id"]
+
+    # 不同选择 → 不同 oid；整本 FULL 导出仍独立存在
+    r_other = post_outputs(api, fx["pid"], {"type": 3, "file_ids": [f1]})
+    assert r_other.status_code == 200, r_other.text
+    other = r_other.json()[0]
+    assert other["id"] not in (full_out["id"], out["id"])
+    assert other["chapter_id"] != out["chapter_id"]
+    assert other["chapter_name"] == "已选 1 页"  # 无 selection_name 时默认按页数
+    assert [p["source"] for p in json.loads(zip_entries(download(api, other["link"]).content)["manifest.json"])["pages"]] == ["P01.png"]
+    listed = api.get(f"/projects/{fx['pid']}/outputs").json()
+    assert len(listed) == 3
+
+    # 选择顺序 [f2, f1] 仍按项目页面顺序输出（P01 → P02）
+    both = post_outputs(api, fx["pid"], {"type": 3, "file_ids": [f2, f1], "selection_name": "已选 2 页"})
+    assert both.status_code == 200, both.text
+    both_entries = zip_entries(download(api, both.json()[0]["link"]).content)
+    assert "PSD/P01.psd" in both_entries and "PSD/P02.psd" in both_entries
+    both_manifest = json.loads(both_entries["manifest.json"])
+    assert [p["source"] for p in both_manifest["pages"]] == ["P01.png", "P02.png"]
+
+
+def test_psd_export_selected_file_ids_validation(api: Api, fake_psd):
+    fx = make_project(api, targets=["zh-CN"])
+    f1, _f2 = fx["fids"]
+    cases = [
+        ({"type": 0, "file_ids": [f1]}, "OUTPUT_SELECTION_UNSUPPORTED"),
+        ({"type": 2, "file_ids": [f1]}, "OUTPUT_SELECTION_UNSUPPORTED"),
+        ({"type": 3, "file_ids": []}, "OUTPUT_FILE_IDS_EMPTY"),
+        ({"type": 3, "file_ids": ["f_not_in_project"]}, "OUTPUT_FILE_IDS_INVALID"),
+        ({"type": 3, "scope": "CHAPTER", "chapter_id": "c_x", "file_ids": [f1]}, "OUTPUT_SELECTION_CONFLICT"),
+    ]
+    for body, code in cases:
+        r = post_outputs(api, fx["pid"], body)
+        assert r.status_code == 422, (body, r.status_code, r.text)
+        assert r.json()["code"] == code, (body, r.json())
+    assert api.get(f"/projects/{fx['pid']}/outputs").json() == []
+
+    # 非 PSD 的按章节（无 file_ids）仍保持旧 422
+    r = post_outputs(api, fx["pid"], {"type": 1, "scope": "CHAPTER", "chapter_id": "c_x"})
+    assert r.status_code == 422 and r.json()["code"] == "OUTPUT_SCOPE_UNSUPPORTED"

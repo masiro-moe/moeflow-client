@@ -1,9 +1,9 @@
-# MoeFlow Client v0.4.5（R35 修正版：客户端在线项目列表、进出与编辑体验优化 + 同步状态显示修正）
+# MoeFlow Client v0.4.5（R35 修正版：客户端在线项目列表、进出与编辑体验优化 + 同步状态显示修正 + 自动化范围导出）
 
 - **发布日期**：2026-12-31
 - **仓库**：<https://github.com/masiro-moe/moeflow-client>
 - **Tag**：`v0.4.5`
-- **版本**：`moeflow_client.__version__ = "0.4.5"`，`pyproject.toml` = `0.4.5`；前端构建 `index-wvNGPpxv.js`（客户端 `/ui` 版 index sha256 `d883e163634dc03d1d814d4ccbbdd38cea38f6801269943faf179a98b1f386ac`）
+- **版本**：`moeflow_client.__version__ = "0.4.5"`，`pyproject.toml` = `0.4.5`；前端构建 `index-BgO9jfsz.js`（客户端 `/ui` 版 index sha256 `4613446fe176713d75815071b86ac68612519efc0158e843e70d7c9173d4c345`）
 - **性质**：**仅客户端在线项目**的体验优化版；包含此前 0.4.4 / 0.4.3 / 0.4.2 全部累积修复
 - **范围**：**网页版前端、线上后端、线上数据均未修改或部署**。共享前端组件的新增能力均以客户端在线模式属性/回调门控，网页版行为不变。
 - **许可**：客户端代码 MIT；psd-studio ISC；第三方依赖、前端构建产物、字体与模型适用各自许可（见 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md)）
@@ -16,6 +16,7 @@
 2. **进出项目慢**：已有本地只读镜像时直接复用、不再每次进入全量 prepare；移除重复项目详情请求；准备请求单飞且可取消等待；
 3. **编辑卡手**：远端变化不再整块重挂载工作区、不再触发全量 prepare；`/api` 直写纳入 self-write grace，避免自己编辑触发全量拉取的反馈环。
 4. **误报同步异常**：自动化产物写回队列的失败不再把整体状态标成「同步异常」；状态条分开显示全量拉取与轻量探测次数，页面隐藏时暂停只读在线镜像的快速探测。
+5. **自动化范围导出**：自动化范围选「已选 / 本页 / 章节」时，PSD 自动导出只包含所选页，不再导出整本。
 
 ## 本轮改动
 
@@ -65,6 +66,19 @@
 - 页面隐藏/最小化时心跳发送 `active:false`（回到前台立即 `active:true`），暂停只读在线镜像的快速探测；本地上传项目的后台下行仍按慢速间隔工作。
 - 未自动删除或丢弃任何自动化失败项（用户数据），失败项在「自动化限速」面板中仍可重试或丢弃。
 
+### 5. 自动化范围导出修复（0.4.5 修正版）
+
+用户反馈：自动化流程多选执行时，框选/OCR/字体/翻译/涂白按所选范围执行，但**自动导出没有按选择范围导出**。
+
+- 根因：`AutomationBar` 已按范围生成 `fileIDs`（本页 / 章节 / 已选，全部=null）并用于 run/font/whiten，但自动导出调用 `createLocalProjectOutput({projectID, format:'psd', exportOptions, languages})` 时**没有传 `fileIDs`**；后端 `/outputs` 只能按整本 `FULL` 或真实章节 `CHAPTER` 导出，所以始终导出整本。
+- 修复：
+  - 前端 `createLocalProjectOutput` 新增 `fileIDs` / `selectionName`，请求体发送 `file_ids` / `selection_name`。
+  - `AutomationBar` 自动导出在非「全部」范围携带 `fileIDs` 与范围名称：本页→`当前页（N 页）`、章节→章节显示名、已选→`已选 N 页`；全部范围仍不传 `fileIDs`，保持整本导出。
+  - 后端 `POST /local/v1/projects/{pid}/outputs` 支持 `file_ids`：仅当 `output_type=3`(PSD) 时允许，按项目页面顺序筛选所选页（不按选择顺序重排）；以独立选择键 `chapter_id=sel_<sha1(sorted ids)[:16]>` 存入现有 CHAPTER 范围，**不与整本 FULL 或真实章节导出互相覆盖**；同一组页面重导复用同一 oid（覆盖），不同选择各自一条；`selection_name` 用于输出文件名/历史显示（默认 `已选 N 页`）。
+  - 选择范围导出返回 `scope=CHAPTER`、`chapter_name` 为范围名；最近导出列表以「范围：…」显示（不伪装成真实章节）。
+  - 新增校验：空选择 → 422 `OUTPUT_FILE_IDS_EMPTY`；未知/不属于项目的 file id → 422 `OUTPUT_FILE_IDS_INVALID`；非 PSD 携带 file_ids → 422 `OUTPUT_SELECTION_UNSUPPORTED`；file_ids 与 scope=CHAPTER 同用 → 422 `OUTPUT_SELECTION_CONFLICT`。
+- UI 说明文案同步更新（不再写“PSD 自动导出不裁剪已选页”）。
+
 ## 发布资产
 
 GitHub Release 提供两份客户端资产（均在 `msr-artifacts` 同时生成 `.sha256`）；**历史 v0.4.2 / v0.4.3 / v0.4.4 Release 保留原资产，不覆盖。** 本次同步状态修正版沿用版本号 **0.4.5**，替换了同日 v0.4.5 Release 的四个资产与 tag 指向；下载时请以本节列出的新 SHA-256 为准。
@@ -72,28 +86,28 @@ GitHub Release 提供两份客户端资产（均在 `msr-artifacts` 同时生成
 ### 1）无模型完整客户端
 
 - 文件：`MoeFlow-R15-win-x64-nomodels.zip`
-- 大小：**231,434,597 B**
-- SHA-256：`cebc7a05fbe029fc11f4e47b28f82c9a45bae717eca60145e917f2c78974a429`
-- 解压后：**10,085 文件 / 641,870,948 B（612.1 MB）**
-- 内容：完整便携 Python 3.11 runtime、site-packages、应用 **0.4.5**、最终 R35（修正版）前端（客户端 `/ui` 版 `index-wvNGPpxv.js`，index sha256 `d883e163634dc03d1d814d4ccbbdd38cea38f6801269943faf179a98b1f386ac`）、psd-studio、`node.exe`、空 `data/`；无任何 `.onnx`/模型权重、无用户数据、无 `.map`。
+- 大小：**231,437,192 B**
+- SHA-256：`5645fedd68756df2686716ffef329d20f90c0f144c824b81c211def7706cc53f`
+- 解压后：**10,085 文件 / 641,878,301 B（612.1 MB）**
+- 内容：完整便携 Python 3.11 runtime、site-packages、应用 **0.4.5**、最终 R35（修正版）前端（客户端 `/ui` 版 `index-BgO9jfsz.js`，index sha256 `4613446fe176713d75815071b86ac68612519efc0158e843e70d7c9173d4c345`）、psd-studio、`node.exe`、空 `data/`；无任何 `.onnx`/模型权重、无用户数据、无 `.map`。
 - 使用：解压后双击 `启动 MoeFlow 测试版.cmd`；模型按 [`docs/models/README.md`](models/README.md) 另行放置或使用正式渠道含模型包。
 
 ### 2）v0.4.4 → v0.4.5 app 文件夹一键覆盖包
 
 - 文件：`MoeFlow-R15-patch-r35-v0.4.5.zip`
-- 大小：**1,408,654 B**
-- SHA-256：`7c28abed4f6e71309db81a368d3cd3278070c542e3549b6bee8b1bba248fd73e`
+- 大小：**1,442,742 B**
+- SHA-256：`57d0c3581450fc0ec74c074f9791235d3ec2cbc2e93c5beacd3677291f062bb0`
 - 适用：**v0.4.4 完整客户端**（去模型包已验证；含模型如为官方 v0.4.4 包同样为覆盖文件）。**不适用于 v0.4.3 及更早版本**，请使用完整包或先升到 v0.4.4。
-- 内容：**18 个覆盖文件**（修改后的 `app/moeflow_client` 源码/相关 `.pyc`、最终前端静态资源、`BUILD-INFO.json`、`使用说明.txt`）+ `升级说明-R35-v0.4.5.txt` + `overlay-r35-v0.4.5-manifest.json`；**不含** `runtime/`、`models/`、`data/`、模型权重、`.map`。
+- 内容：**20 个覆盖文件**（修改后的 `app/moeflow_client` 源码/相关 `.pyc`、最终前端静态资源、`BUILD-INFO.json`、`使用说明.txt`）+ `升级说明-R35-v0.4.5.txt` + `overlay-r35-v0.4.5-manifest.json`；**不含** `runtime/`、`models/`、`data/`、模型权重、`.map`。
 - 使用：关闭客户端 → 解压到客户端根目录（与 `runtime/`、`app/`、`data/` 同级）并覆盖 → 重启；`/local/v1/health` 版本应为 `0.4.5`。原有 `data/` 保留；只新增 add-only 表 `online_manual_write`（首次手工直写自动创建）。
 - 说明：旧前端资源（`index-RbfCCJv6.js`、`onlineApi-B3MljCzU.js`、`webExport-svkVzdEI.js`、`zip-fs-wasm-BJJ4_CwV.js`）留在原处无害，新 index 不再引用；overlay 清单的 `removed_files` 记录这些旧资源。
 
 ## 验证
 
-- **前端**：全量 Jest **197 suites / 3273 tests passed**；`tsc --noEmit` 为与上一版相同的 129 个既有错误，改动文件 0 新增；新增 `onlineList.test.ts` 与扩展 `onlineApi.test.ts`、`SyncStatusBar.test.ts`。
-- **客户端后端**：`pytest` 相关集合 **162 passed**，其中新增 `test_online_self_write.py` / `test_online_mirror_singleflight.py` 共 **20 passed**，`test_pull_sync.py` 新增「自动化 outbox 失败不标同步错误」用例；覆盖路径解析、缺失表安全、proxy 成功/失败/GET、grace/min-interval、并发单飞/异常传播/清理/重入。
-- **完整包**：逐文件 SHA-256 对照 manifest 通过（`FULL_ZIP_MANIFEST_OK`；10,085 文件、总字节 641,870,948、无 `.onnx`、`data/` 为空、无凭据/配置/演示数据）；便携包启动 `/local/v1/health` 返回 `version=0.4.5`，`/ui/` 引用 `index-wvNGPpxv.js`，index sha256 `d883e163…86ac`。
-- **覆盖包**：应用到干净 v0.4.4 完整包后 18 个 payload 文件逐一校验通过（`OVERLAY_TEST_OK`）；应用后的包可启动，`/local/v1/health` = `0.4.5`。
+- **前端**：全量 Jest **197 suites / 3276 tests passed**；`tsc --noEmit` 为与上一版相同的 129 个既有错误，改动文件 0 新增；新增 `onlineList.test.ts` 与扩展 `onlineApi.test.ts`、`SyncStatusBar.test.ts`、自动化导出相关测试。
+- **客户端后端**：sync/proxy 相关集合 **162 passed**；`test_psd_export.py` + `test_exports.py` **108 passed**（含新增的已选范围导出 2 个用例）；`test_automation_whiten.py` **17 passed**；其中 `test_online_self_write.py` / `test_online_mirror_singleflight.py` 共 **20 passed**。
+- **完整包**：逐文件 SHA-256 对照 manifest 通过（`FULL_ZIP_MANIFEST_OK`；10,085 文件、总字节 641,878,301、无 `.onnx`、`data/` 为空、无凭据/配置/演示数据）；便携包启动 `/local/v1/health` 返回 `version=0.4.5`，`/ui/` 引用 `index-BgO9jfsz.js`，index sha256 `4613446f…c345`。
+- **覆盖包**：应用到干净 v0.4.4 完整包后 20 个 payload 文件逐一校验通过（`OVERLAY_TEST_OK`）；应用后的包可启动，`/local/v1/health` = `0.4.5`。
 - **隔离客户端实测**（复制自用户数据，不触碰 `.demo` 原数据，无后台 worker）：
   - 真实数据：进行中 1 项 / 已完结 3 项切换正确；项目搜索命中 1 项；进入测试项目后返回，团队/项目集/搜索词/状态标签恢复；无控制台/网络错误。
   - 进入已有本地镜像的项目：工作区壳约 125ms 可见，项目详情仅 1 次 GET，**0 次 `/local/v1/online/projects/<pid>/local-mirror/prepare`**；此前每次进入都会触发全量 prepare。
@@ -103,6 +117,11 @@ GitHub Release 提供两份客户端资产（均在 `msr-artifacts` 同时生成
   - 修复前：`/sync/status` 顶层 `state=error`（down 为 `synced`，version 15，`full_pull_count=15`，`probe_count=1912`，outbox failed 5 / done 100）；UI 显示「同步异常」。
   - 修复后：顶层 `state=synced`；UI 显示绿色「已同步」+ 琥珀色「自动化失败 5」，tooltip 为「全量拉取 15 次 · 轻量探测 1912 次」，不再出现「同步异常」；准备/等待待推状态仍为 `syncing`。
   - 用 `C:\MSRMF` 实际客户端目录更新到 v0.4.5（保留 data/models）并以已有账号启动：登录成功，进入「测试项目1」后状态 `synced`；首次 pull 将 version 从 2 升到 3、`full_pull_count` 25→26；无控制台/网络错误；测试日志位于 `C:\MSRMF\MoeFlow\data\logs\`。
+- **自动化已选导出实测**（`C:\MSRMF` 账号/数据副本，真实 psd-studio）：
+  - 对本地镜像项目选取第 1、3 页（3 页项目）请求 `POST /local/v1/projects/<pid>/outputs`：`type=3, file_ids=[f1,f3], selection_name="已选 2 页"`；
+  - 返回 `scope=CHAPTER, chapter_id=sel_5c48b1f2b5bec9fd, file_name="测试项目1 - 已选 2 页 - PSD.zip"`；
+  - 真实 PSD ZIP 仅含 `PSD/1c338342….psd` 与 `PSD/宣传图手机.psd`（共 2 页），`manifest.json` 的 pages 只包含所选两张原图，`chapter.name="已选 2 页"`；
+  - 同组重导复用同一 oid，不同选择/整本导出互不覆盖（backend tests 覆盖）。
 - **网页版**：本次未构建部署网页版、未改线上后端/`/www/wwwroot/moeflow-v2/frontend`；仅桌面客户端静态前端与成品包更新。
 
 ## 已知限制与后续
@@ -112,7 +131,7 @@ GitHub Release 提供两份客户端资产（均在 `msr-artifacts` 同时生成
 - 离开工作区会取消前端等待与状态更新；客户端本地服务中已开始的 prepare 可能仍在后台收尾一次。prepare 仍持有镜像写锁完成整次刷新；本版通过「已有镜像不再自动 prepare + 前后端单飞 + 离开取消等待」降低影响。
 - 持续编辑期间，每次 `/api` 写入都会刷新 8 秒 grace，下行全量会延后到停止编辑并静默后执行；这避免编辑时被全量打断，但其他端的修改在持续编辑期间也会延后。
 - 自动化产物队列的失败项仍会保留并显示「自动化失败 N」；本版不自动删除/丢弃这些条目，需要用户在「自动化限速」中重试或丢弃。
-- 未包含（后续）：无独显机器自动/GPU 模式的硬件回退、自动化生成式 LLM 判断、已选页的 PSD 内容裁剪、在线后端增量同步协议、把 prepare 的网络阶段完全移出镜像写锁。
+- 未包含（后续）：无独显机器自动/GPU 模式的硬件回退、自动化生成式 LLM 判断、在线后端增量同步协议、把 prepare 的网络阶段完全移出镜像写锁。
 
 ## 主要文件
 
@@ -127,9 +146,10 @@ GitHub Release 提供两份客户端资产（均在 `msr-artifacts` 同时生成
 - 客户端后端：
   - `src/moeflow_client/upload/online_workspace.py`
   - `src/moeflow_client/api/proxy.py`
+  - `src/moeflow_client/api/exports.py`
   - `src/moeflow_client/upload/pull_sync.py`
   - `src/moeflow_client/upload/online_bridge.py`
-  - `tests/test_online_self_write.py`、`tests/test_online_mirror_singleflight.py`、`tests/test_pull_sync.py`
+  - `tests/test_online_self_write.py`、`tests/test_online_mirror_singleflight.py`、`tests/test_pull_sync.py`、`tests/test_psd_export.py`
 - 客户端静态前端：`src/moeflow_client/static/web/`（30 个构建文件 + `moeflow-build.json`，无 `.map`）
 
 > 更早版本：见 [0.4.4 发布说明](RELEASE-v0.4.4.md)、[0.4.3 发布说明](RELEASE-v0.4.3.md)、[0.4.2 发布说明](RELEASE-v0.4.2.md)、[0.4.1 发布说明](RELEASE-v0.4.1.md)。

@@ -38,6 +38,7 @@ GET  /local/v1/exports/{oid}/{stored_name}     → 文件字节（Content-Dispos
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import threading
@@ -122,6 +123,11 @@ class OutputCreateIn(BaseModel):
     chapter_id: str | None = None
     export_options: dict[str, Any] | None = None
     languages: list[str] | None = None
+    # 2026-12-31：自动化「已选/本页/章节」导出裁剪：仅导出这些本地 file id（仅 PSD）。
+    # 非空时后端以 CHAPTER 键（chapter_id=sel_<hash>）保存，避免覆盖 FULL/真实章节导出；
+    # selection_name 仅用于输出文件名/历史显示（如「已选 3 页」「当前页」「第一章」）。
+    file_ids: list[str] | None = None
+    selection_name: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -489,8 +495,51 @@ def create_project_outputs(
             "客户端本地导出暂不支持按章节（本地没有章节），请选择「整个项目」",
             scope=scope,
         )
+    selected_ids: list[str] = []
+    if data.file_ids is not None:
+        # 2026-12-31：自动化「已选/本页/章节」的 PSD 自动导出裁剪。
+        # 客户端 automation 只发 file_ids（+ selection_name）；后端用 CHAPTER 键保存，
+        # 以免覆盖整本 FULL 导出或真实章节导出；同一组文件重复导出仍复用同一 oid（覆盖）。
+        if output_type != exporting.OUTPUT_TYPE_PSD:
+            raise ApiError(
+                422,
+                "OUTPUT_SELECTION_UNSUPPORTED",
+                "按所选图片/页导出目前仅支持 PSD 分层导出",
+                type=output_type,
+            )
+        if scope == exporting.OUTPUT_SCOPE_CHAPTER:
+            raise ApiError(
+                422,
+                "OUTPUT_SELECTION_CONFLICT",
+                "file_ids 与 scope=CHAPTER 不能同时使用（二选一）",
+                scope=scope,
+            )
+        seen: set[str] = set()
+        for raw_id in data.file_ids:
+            fid = str(raw_id or "").strip()
+            if fid and fid not in seen:
+                seen.add(fid)
+                selected_ids.append(fid)
+        if not selected_ids:
+            raise ApiError(
+                422,
+                "OUTPUT_FILE_IDS_EMPTY",
+                "所选范围为 0 页：请至少选择一张图片后再导出",
+                file_ids=list(data.file_ids),
+            )
     chapter: dict[str, Any] | None = None
-    if scope == exporting.OUTPUT_SCOPE_CHAPTER:
+    if selected_ids:
+        digest = hashlib.sha1("\x00".join(sorted(selected_ids)).encode("utf-8")).hexdigest()[:16]
+        label = str(data.selection_name or "").strip() or f"已选 {len(selected_ids)} 页"
+        label = label[:60]
+        scope = exporting.OUTPUT_SCOPE_CHAPTER
+        chapter = {
+            "chapter_id": f"sel_{digest}",
+            "display_name": label,
+            "start_page_index": 0,
+            "page_count": len(selected_ids),
+        }
+    elif scope == exporting.OUTPUT_SCOPE_CHAPTER:
         chapter = _resolve_chapter(db, pid, data.chapter_id)
 
     targets = _load_targets(db, pid)
@@ -514,7 +563,27 @@ def create_project_outputs(
     with _inflight_key(inflight_key):
         all_pages, blobs = _load_pages(db, pid)
         pages = all_pages
-        if chapter is not None:
+        if selected_ids:
+            available = {str(p["fid"]) for p in all_pages}
+            missing = [fid for fid in selected_ids if fid not in available]
+            if missing:
+                raise ApiError(
+                    422,
+                    "OUTPUT_FILE_IDS_INVALID",
+                    f"所选图片不存在或不属于当前项目：{'、'.join(missing[:5])}",
+                    file_ids=missing[:20],
+                )
+            wanted = set(selected_ids)
+            # 保持项目页面顺序；不按选择顺序重排，PSD 输出顺序与项目一致。
+            pages = [p for p in all_pages if str(p["fid"]) in wanted]
+            if not pages:
+                raise ApiError(
+                    422,
+                    "PSD_NO_PAGES",
+                    "所选范围内没有图片页，无法生成 PSD",
+                    type=output_type,
+                )
+        elif chapter is not None:
             start = chapter["start_page_index"]
             count = chapter["page_count"]
             pages = all_pages[start : start + count]
